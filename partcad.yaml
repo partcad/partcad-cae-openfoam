@@ -14,7 +14,9 @@
 #     ports each condition landed on, with the faces of the part each covers.
 #   * It answers with `findings` beside `success`: what the analysis has to say
 #     about the part. An empty list is a pass, and is what `pc qual test`
-#     requires.
+#     requires of a part that states no `validation:`. Beside them it answers
+#     with `measurements`, the numbers such a `validation:` reads (see the
+#     README's "What `cfd` measures").
 
 name: //pub/feature/cae/openfoam
 desc: |
@@ -24,8 +26,8 @@ desc: |
   The part is the fluid volume. Its inlets are driven by a pressure (the `load:`
   of the port over the area its sketch covers), its outlets are held at the
   reference pressure, and every other surface is a no-slip wall. The result is
-  the boundary coloured by pressure, and the flow rate, speeds and Reynolds
-  number as measurements.
+  the boundary coloured by pressure, and the flow rate, speeds, pressure drop
+  and Reynolds number as measurements.
 
 # What the script imports. Declared even though the image carries them, because
 # `dockerImage` says where the analysis runs *best*, not where it runs at all: a
