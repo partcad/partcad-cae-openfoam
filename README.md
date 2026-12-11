@@ -55,11 +55,62 @@ is exactly as large as its sketch. A port with no sketch covers the face it lies
 What comes back:
 
 * `<part>.cfd.glb`, the part's boundary coloured by pressure, which the Digital Thread's CFD tab shows;
-* a measurement line in the log -- flow rate, mean outlet speed, peak speed, Reynolds number, the
-  pressure each inlet was driven at, cell count, iterations to a steady state;
-* **findings**, which fail `pc qual test`: a flow that did not settle, a flow fast enough to be
-  turbulent (Reynolds number past 2300, where this laminar analysis stops applying), a speed past
-  `max_velocity`, and a flow rate short of `min_flow_rate` when that is set.
+* **measurements**, the numbers a part's `validation:` reads (see [below](#what-cfd-measures));
+* a summary line, logged as a note (INFO) rather than a warning -- flow rate, mean outlet speed, peak
+  speed, Reynolds number, the pressure each inlet was driven at, cell count, iterations to a steady
+  state;
+* **findings**, which fail `pc qual test` of a part that states no `validation:`: a flow that did not
+  settle, a flow fast enough to be turbulent (Reynolds number past 2300, where this laminar analysis
+  stops applying), a speed past `max_velocity`, and a flow rate short of `min_flow_rate` when that is
+  set.
+
+### What `cfd` measures
+
+Beside its findings, `cfd` answers with **measurements**: the numbers it arrived at, under the names PartCAD
+gives them and in SI, so that a part can state its own limits beside its conditions instead of leaving them to
+this package's thresholds:
+
+| Name | Unit | What it is |
+| --- | --- | --- |
+| `flow_rate` | m^3/s | the volume of fluid leaving through the outlets each second |
+| `peak_speed` | m/s | the highest speed of the fluid in any cell |
+| `mean_speed` | m/s | `flow_rate` over the outlets' total area |
+| `pressure_drop` | Pa | the static pressure on the inlets less that on the outlets |
+| `reynolds` | | the Reynolds number at the outlets: laminar below about 2300 |
+
+```yaml
+    cfd:
+      flowing:
+        load:
+          pipe-inlet: 0.005 N
+        outlet:
+          - pipe-outlet
+        validation: flow_rate >= 1.5e-6 and peak_speed <= 0.05 and reynolds < 2300
+```
+
+How each is had, since a solver's answer can be read several ways:
+
+* `flow_rate` is simpleFoam's own volume flux, `phi`, summed over the faces of every outlet patch. It is
+  positive leaving, since a boundary face's normal points out of the fluid.
+* `peak_speed` is the largest speed over the **cell centres**, which is where a finite-volume solver has a
+  velocity at all.
+* `mean_speed` divides by the outlets' area as PartCAD measured it on the part -- the faces each outlet's
+  port covers -- rather than by the mesh's patches, which are those faces cut into flat polygons (0.4% short
+  of them on the example's bore).
+* `pressure_drop` is the area-weighted mean static pressure on the inlet patches less that on the outlet
+  patches, multiplied by `density`: simpleFoam's `p` is kinematic, a pressure over the density. With the
+  inlets and outlets held at fixed pressures, as this package holds them, it is the pressure the `load:`
+  drives the flow with.
+* `reynolds` is `density * |mean_speed| * sqrt(4 * outlet area / pi) / viscosity`, across the diameter of a
+  circle of the outlets' area -- the bore's own, for a round one. It is the formula PartCAD's other flow
+  implementations state it by, so a validation reads the same number from each.
+
+A part that states a `validation:` is judged by it in place of this package's thresholds: each finding they
+make names the parameter that decided it, as `limit` (`max_velocity`, `min_flow_rate`), and PartCAD does not
+fail a validated part over one. A finding that names none says the numbers cannot be trusted, and fails it all
+the same: a flow that did not settle within `iterations`, a flow too fast for a laminar model, a port that
+covers no surface of the part, or a surface of the mesh that matches no face of it. The measurements are
+reported either way.
 
 ### The pipeline
 
@@ -143,9 +194,12 @@ pytest
 ```
 
 beside an installed `partcad` (the script imports PartCAD's sandbox helpers; `conftest.py` finds them).
-The readers, the case writer and the messages a machine without OpenFOAM gets are checked everywhere; the
-example pipe is solved and compared with Hagen-Poiseuille where OpenFOAM, gmsh and build123d are all
-present, and skipped elsewhere.
+The readers, the face areas and the area-weighted means they make, the case writer, the measurements in
+their names and units (and left out when there is nothing to say), every threshold's finding naming its
+`limit` and every other naming none, and the messages a machine without OpenFOAM gets are checked
+everywhere. Where OpenFOAM, gmsh and build123d are all present, the example pipe is solved and its
+measurements compared with Hagen-Poiseuille, and solved again with too few iterations to settle, which has
+to be a finding with no `limit`; elsewhere those two are skipped.
 
 To keep a case for inspection, set `PARTCAD_OPENFOAM_CASE` to an empty directory before the daemon
 starts: the analysis writes its case there instead of into a temporary directory.

@@ -350,6 +350,66 @@ def read_patch(case, time, name, patch):
     return _values(body, False)
 
 
+def face_area(points, face):
+    """The area of one face: half the magnitude of the sum of its edges' cross products.
+
+    That is the magnitude of OpenFOAM's own face area vector, which it sums
+    from triangles fanned about the face's centre: the centre drops out of that
+    sum, so a face that is not quite flat -- a polyhedral dual mesh has them
+    wherever a wall curves -- measures the same here as it does to the solver.
+    The corners are taken relative to the first, so that a small face far from
+    the origin is not the difference of two large numbers.
+    """
+    x0, y0, z0 = points[face[0]]
+    corners = [(x - x0, y - y0, z - z0) for x, y, z in (points[k] for k in face)]
+    sx = sy = sz = 0.0
+    for (ax, ay, az), (bx, by, bz) in zip(corners, corners[1:] + corners[:1]):
+        sx += ay * bz - az * by
+        sy += az * bx - ax * bz
+        sz += ax * by - ay * bx
+    return 0.5 * (sx * sx + sy * sy + sz * sz) ** 0.5
+
+
+def patch_areas(case, patches):
+    """Patch name -> the area of each of its faces, in the order its values are written in.
+
+    In square metres, since the mesh is. A patch the mesh does not have -- a
+    condition gmsh found no surface for -- has no faces.
+    """
+    points = read_points(case)
+    faces = read_faces(case)
+    boundary = read_boundary(case)
+    areas = {}
+    for name in patches:
+        _kind, start, count = boundary.get(name, (None, 0, 0))
+        areas[name] = [face_area(points, faces[k]) for k in range(start, start + count)]
+    return areas
+
+
+def patch_mean(case, time, name, patches, areas):
+    """The area-weighted mean of a scalar field over the faces of some patches, or None when it cannot be had.
+
+    `areas` is what 'patch_areas()' answered. A patch written as one uniform
+    value holds it on every face. One with no faces is not there and adds
+    nothing; one whose values are missing, or do not number its faces, makes
+    the mean unknown rather than a mean of the others -- an average of two
+    inlets with one left out is a different number, not a rougher one.
+    """
+    total = weighted = 0.0
+    for patch in patches:
+        faces = areas.get(patch) or []
+        if not faces:
+            continue
+        values = read_patch(case, time, name, patch)
+        if values is not None and len(values) == 1:
+            values = values * len(faces)
+        if values is None or len(values) != len(faces):
+            return None
+        total += sum(faces)
+        weighted += sum(value * area for value, area in zip(values, faces))
+    return weighted / total if total else None
+
+
 def latest_time(case):
     """The newest time directory a solver wrote, as its name."""
     times = [entry for entry in os.listdir(case) if re.fullmatch(r"[0-9.eE+-]+", entry) and entry != "0"]

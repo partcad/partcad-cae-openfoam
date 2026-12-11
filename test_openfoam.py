@@ -10,9 +10,10 @@ with two spellings of the same list, which is the part most likely to be quietly
 wrong; the case writer is text; and a machine with no OpenFOAM, or the other
 lineage of it, has to be told what to do rather than shown a traceback.
 
-The last test is the analysis itself, on the example's pipe, against
-Hagen-Poiseuille. It runs where OpenFOAM, gmsh and build123d all are -- in this
-package's image, or on a workstation that has them -- and is skipped elsewhere.
+The last two tests are the analysis itself, on the example's pipe: its
+measurements against Hagen-Poiseuille, and a solve given too few iterations to
+settle. They run where OpenFOAM, gmsh and build123d all are -- in this
+package's image, or on a workstation that has them -- and are skipped elsewhere.
 
 Run with `pytest` from this directory, beside an installed `partcad` (for the
 sandbox helpers the script imports; see `conftest.py`).
@@ -171,6 +172,128 @@ def test_an_analysis_with_no_outlet_says_what_is_missing():
     assert "outlet" in result["exception"]
 
 
+def test_a_face_measures_what_openfoam_makes_of_it(case):
+    """Half the summed cross products: exact for a flat face, and OpenFOAM's own area for one that is not."""
+    points = foam.read_points(case)
+    faces = foam.read_faces(case)
+    assert foam.face_area(points, faces[0]) == pytest.approx(0.5)
+    # A quad folded along its diagonal, which a sum of two triangles' areas
+    # would make 1.0: OpenFOAM's face area vector is the sum of the triangles'
+    # area *vectors*, and its magnitude is the face's area to the solver.
+    assert foam.face_area(points, faces[1]) == pytest.approx(math.sqrt(2) / 2)
+    assert foam.face_area(points, faces[2]) == pytest.approx(math.sqrt(3) / 2)
+    # A square a tenth of a millimetre across, over a kilometre from the
+    # origin: measured from its own corner, not as a difference of millions.
+    far = [(1e3, 1e3, 0.0), (1e3 + 1e-4, 1e3, 0.0), (1e3 + 1e-4, 1e3 + 1e-4, 0.0), (1e3, 1e3 + 1e-4, 0.0)]
+    assert foam.face_area(far, [0, 1, 2, 3]) == pytest.approx(1e-8, rel=1e-6)
+
+
+def test_a_patch_mean_weighs_each_face_by_its_area(case):
+    _file(
+        case,
+        "constant/polyMesh/boundary",
+        "polyBoundaryMesh",
+        "2\n(\n    inlet0 { type patch; nFaces 2; startFace 1; }\n"
+        "    outlet0 { type patch; nFaces 0; startFace 3; }\n)\n",
+    )
+    _file(
+        case,
+        "7/p",
+        "volScalarField",
+        "dimensions [0 2 -2 0 0 0 0];\ninternalField uniform 4;\nboundaryField\n{\n"
+        "    inlet0 { type calculated; value nonuniform List<scalar> 2(1 2); }\n"
+        "    outlet0 { type fixedValue; value uniform 0; }\n}\n",
+    )
+    _file(
+        case,
+        "8/p",
+        "volScalarField",
+        "dimensions [0 2 -2 0 0 0 0];\ninternalField uniform 4;\nboundaryField\n{\n"
+        "    inlet0 { type fixedValue; value uniform 3; }\n}\n",
+    )
+    _file(
+        case,
+        "9/p",
+        "volScalarField",
+        "dimensions [0 2 -2 0 0 0 0];\ninternalField uniform 4;\nboundaryField\n{\n"
+        "    inlet0 { type zeroGradient; }\n}\n",
+    )
+    areas = foam.patch_areas(case, ["inlet0", "outlet0", "nowhere"])
+    assert areas["inlet0"] == pytest.approx([math.sqrt(2) / 2, math.sqrt(3) / 2])
+    assert areas["outlet0"] == [] and areas["nowhere"] == []
+    weighted = (math.sqrt(2) / 2 * 1 + math.sqrt(3) / 2 * 2) / (math.sqrt(2) / 2 + math.sqrt(3) / 2)
+    assert foam.patch_mean(case, "7", "p", ["inlet0"], areas) == pytest.approx(weighted)
+    # A patch the mesh does not have adds nothing, and all of them that is nothing at all.
+    assert foam.patch_mean(case, "7", "p", ["inlet0", "outlet0", "nowhere"], areas) == pytest.approx(weighted)
+    assert foam.patch_mean(case, "7", "p", ["outlet0"], areas) is None
+    # One uniform value holds on every face.
+    assert foam.patch_mean(case, "8", "p", ["inlet0"], areas) == pytest.approx(3.0)
+    # A patch with faces and no value written makes the mean unknown.
+    assert foam.patch_mean(case, "9", "p", ["inlet0"], areas) is None
+
+
+def test_the_measurements_are_partcads_names_in_si():
+    """Nothing converted, since OpenFOAM works in SI too -- but plain floats, whatever they were computed as."""
+    numpy = pytest.importorskip("numpy")
+    area = math.pi * 0.005**2
+    measured = cfd_openfoam._measurements(
+        numpy.float64(1.5e-6), numpy.float64(0.04), numpy.float64(63.66), area, 900.0, 0.1
+    )
+    assert measured == {
+        "flow_rate": pytest.approx(1.5e-6),
+        "peak_speed": pytest.approx(0.04),
+        "mean_speed": pytest.approx(1.5e-6 / area),
+        "pressure_drop": pytest.approx(63.66),
+        # Across the bore's own diameter, 10 mm.
+        "reynolds": pytest.approx(900.0 * (1.5e-6 / area) * 0.01 / 0.1),
+    }
+    assert all(type(value) is float for value in measured.values())
+
+
+def test_a_measurement_with_nothing_honest_to_say_is_left_out():
+    """Left out rather than reported as nought, which a validation would read as a flow that stood still."""
+    measured = cfd_openfoam._measurements(1.5e-6, None, None, 0.0, 900.0, 0.1)
+    assert measured == {"flow_rate": 1.5e-6}
+
+
+def test_the_reynolds_number_is_the_one_every_flow_implementation_states():
+    """density * |mean speed| * sqrt(4 * outlet area / pi) / viscosity: a flow backwards is as fast."""
+    area = math.pi * 0.005**2
+    assert cfd_openfoam._reynolds(0.02, area, 900.0, 0.1) == pytest.approx(1.8)
+    assert cfd_openfoam._reynolds(-0.02, area, 900.0, 0.1) == pytest.approx(1.8)
+
+
+@pytest.mark.parametrize(
+    "request_, peak_speed, flow, limit",
+    [
+        ({"max_velocity": 50}, 80.0, 1e-3, "max_velocity"),
+        ({"max_velocity": 50, "min_flow_rate": 1e-6}, 0.04, 1e-7, "min_flow_rate"),
+    ],
+)
+def test_every_finding_of_a_threshold_names_it(request_, peak_speed, flow, limit):
+    """What lets a part's own 'validation:' replace it: PartCAD does not fail a validated part over a 'limit'."""
+    findings = cfd_openfoam._verdict(peak_speed, flow, request_)
+    assert [finding["limit"] for finding in findings] == [limit]
+
+
+def test_a_finding_that_says_the_numbers_cannot_be_trusted_names_no_limit():
+    """Not settling, a flow past laminar, a port on nothing: each fails a part whatever its validation says."""
+    findings = cfd_openfoam._validity(None, 5000.0, {"iterations": 10})
+    assert len(findings) == 2
+    assert "did not settle within 10 iterations" in findings[0]["message"]
+    assert "turbulent" in findings[1]["message"]
+    findings.append(cfd_openfoam._nothing_covered({"port": "inlet"}))
+    assert not any("limit" in finding for finding in findings)
+    assert cfd_openfoam._validity(139, 1.78, {}) == []
+
+
+def test_a_run_that_ran_out_of_iterations_is_told_from_one_that_settled():
+    """Both end the same way, exit code and all; only the line saying it settled tells them apart."""
+    settled = "Time = 139\n...\n\nSIMPLE solution converged in 139 iterations\n\nEnd\n"
+    assert cfd_openfoam._iterations(settled) == 139
+    assert cfd_openfoam._iterations("Time = 3\n...\nExecutionTime = 0.2 s\n\nEnd\n") is None
+
+
 def _openfoam_here():
     try:
         foam.environment()
@@ -179,9 +302,8 @@ def _openfoam_here():
         return False
 
 
-@pytest.mark.skipif(not _openfoam_here(), reason="needs OpenFOAM")
-def test_the_example_pipe_reads_hagen_poiseuille(tmp_path):
-    """5 mN through a 10x100 mm bore of a light oil: 1.5625 mL/s, laminar."""
+def _pipe(**parameters):
+    """The example's pipe: 5 mN through a 10x100 mm bore of a light oil, prepared as PartCAD hands it over."""
     build123d = pytest.importorskip("build123d")
     pytest.importorskip("gmsh")
 
@@ -199,13 +321,56 @@ def test_the_example_pipe_reads_hagen_poiseuille(tmp_path):
         "density": 900,
         "viscosity": 0.1,
         "mesh_size": 0.008,
+        **parameters,
     }
     assert support.prepare(request) == []
+    return request
+
+
+# The bore's cross-section, in m^2, and the pressure 5 mN over it drives the
+# flow with, in Pa.
+BORE = math.pi * 0.005**2
+DRIVE = 0.005 / BORE
+
+
+@pytest.mark.skipif(not _openfoam_here(), reason="needs OpenFOAM")
+def test_the_example_pipe_reads_hagen_poiseuille(tmp_path):
+    """5 mN through a 10x100 mm bore of a light oil: 1.5625 mL/s, laminar."""
+    request = _pipe()
     path = str(tmp_path / "pipe.cfd.glb")
     result = cfd_openfoam.process(path, request)
     assert result["success"], result.get("exception")
     assert result["findings"] == []
-    flow = float(result["warnings"][0].split("Flow rate ")[1].split(" ")[0])
-    expected = 0.005 / (8 * math.pi * 0.1 * 0.1) * math.pi * 0.005**2
-    assert flow == pytest.approx(expected, rel=0.02)
     assert os.path.getsize(path) > 0
+
+    measured = result["measurements"]
+    assert set(measured) == {"flow_rate", "peak_speed", "mean_speed", "pressure_drop", "reynolds"}
+    assert all(type(value) is float for value in measured.values())
+    expected = 0.005 / (8 * math.pi * 0.1 * 0.1) * BORE
+    assert measured["flow_rate"] == pytest.approx(expected, rel=0.02)
+    assert measured["mean_speed"] == pytest.approx(measured["flow_rate"] / BORE, rel=1e-6)
+    # A parabolic profile's centreline is twice its mean, and a cell centre
+    # comes close to the axis.
+    assert measured["peak_speed"] == pytest.approx(2 * expected / BORE, rel=0.02)
+    # In Pa: simpleFoam's own pressure is this over the oil's 900 kg/m^3.
+    assert measured["pressure_drop"] == pytest.approx(DRIVE, rel=1e-6)
+    assert measured["reynolds"] == pytest.approx(900 * measured["mean_speed"] * 0.01 / 0.1, rel=1e-6)
+
+    # The summary says the same numbers, as a note: a run that went fine is not a warning.
+    assert not result.get("warnings")
+    assert "Flow rate %.4g m^3/s" % measured["flow_rate"] in result["notes"][0]
+
+
+@pytest.mark.skipif(not _openfoam_here(), reason="needs OpenFOAM")
+def test_a_flow_that_did_not_settle_is_a_finding_no_validation_overrules(tmp_path):
+    """Three iterations are not a steady state: said so with no 'limit', and the numbers reported all the same."""
+    request = _pipe(mesh_size=0.03, iterations=3)
+    result = cfd_openfoam.process(str(tmp_path / "pipe.cfd.glb"), request)
+    assert result["success"], result.get("exception")
+    unsettled = [finding for finding in result["findings"] if "did not settle" in finding["message"]]
+    assert len(unsettled) == 1
+    assert "limit" not in unsettled[0]
+    assert result["measurements"]["flow_rate"] > 0
+    assert result["measurements"]["pressure_drop"] == pytest.approx(DRIVE, rel=1e-6)
+    assert not result.get("warnings")
+    assert "steady after" not in result["notes"][0]

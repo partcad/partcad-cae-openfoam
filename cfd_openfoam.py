@@ -26,6 +26,23 @@ dual polyhedra, because a cell-centred solver on raw tetrahedra is a poor
 solver (13% low on the example's pipe, against 0.4% on the same mesh's dual);
 `simpleFoam` marches to a steady state; and the result is read back from the
 case's ASCII files, with no OpenFOAM library in Python at all.
+
+What goes back is a glTF at `path`, the part's boundary coloured by pressure;
+`findings`, what the analysis has to say about the part; one line of `notes`
+summing the run up; and `measurements`, the numbers it arrived at, under
+PartCAD's names and in SI --
+
+    flow_rate       m^3/s  the volume leaving through the outlets each second
+    peak_speed      m/s    the highest speed in any cell
+    mean_speed      m/s    the flow rate over the outlets' area
+    pressure_drop   Pa     static pressure, inlets minus outlets
+    reynolds               at the outlets: laminar below about 2300
+
+A part that states a `validation:` is judged by those, against limits of its
+own (`flow_rate >= 1.5e-6 and peak_speed <= 0.05`), and the findings of this
+package's thresholds are only reported beside it. A part that states none passes
+when `findings` is empty, which is what `pc qual test`'s `cfd` check requires
+of it.
 """
 
 import math
@@ -118,22 +135,116 @@ def _analyse(path, request):
         iterations = _iterations(log)
         time = foam.latest_time(case)
         cell_count = max(foam.read_owner(case)) + 1
+        # The speed in every cell, at its centre: a finite-volume solver has a
+        # velocity there and nowhere else, so that is what the peak is over.
         speeds = [math.sqrt(x * x + y * y + z * z) for x, y, z in foam.read_cells(case, time, "U", cell_count)]
         kinematic = foam.read_cells(case, time, "p", len(speeds))
         pressure = [value * density for value in kinematic]
+        # What leaves: the solver's own volume flux through every outlet face,
+        # in m^3/s. A boundary face's normal points out of the fluid, so the
+        # flux is positive where the flow goes out -- and a patch with no flux
+        # written is one the mesh does not have, through which nothing left.
         flow = 0.0
         for name in outlets:
             flow += sum(foam.read_patch(case, time, "phi", name) or [0.0])
+        # The static pressure at each end, averaged over its faces by area.
+        # Kinematic, as 'p' is in an incompressible solver -- pressure over
+        # density -- until it is multiplied back by the density.
+        areas = foam.patch_areas(case, [*inlets, *outlets])
+        upstream = foam.patch_mean(case, time, "p", inlets, areas)
+        downstream = foam.patch_mean(case, time, "p", outlets, areas)
+        pressure_drop = None
+        if upstream is not None and downstream is not None:
+            pressure_drop = (upstream - downstream) * density
 
         vertices, triangles, values = foam.boundary_surface(case, pressure)
         support.write_glb(path, vertices, triangles, values)
 
+    # The outlets' area as PartCAD measured it on the part, which PartCAD's
+    # other flow implementations divide by too: the mesh's patches are the same
+    # faces cut into flat polygons, a fraction of a percent short on a round bore.
     outlet_area = sum(float(record["area"]) for record in outlet_records) * M2_PER_MM2
-    mean_speed = flow / outlet_area if outlet_area else 0.0
-    hydraulic_diameter = math.sqrt(4.0 * outlet_area / math.pi) if outlet_area else 0.0
-    reynolds = density * abs(mean_speed) * hydraulic_diameter / viscosity
-    peak_speed = max(speeds, default=0.0)
+    measured = _measurements(flow, max(speeds, default=None), pressure_drop, outlet_area, density, viscosity)
+    mean_speed = measured.get("mean_speed", 0.0)
+    reynolds = measured.get("reynolds", 0.0)
+    peak_speed = measured.get("peak_speed", 0.0)
 
+    findings.extend(_validity(iterations, reynolds, request))
+    findings.extend(_verdict(peak_speed, flow, request))
+
+    applied = ", ".join("%.4g Pa" % value for value in pressures.values())
+    return {
+        "success": True,
+        "findings": findings,
+        # What a part's 'validation:' reads. Reported whether or not there is a
+        # finding, since a validation may be what replaces the thresholds that
+        # made one; a PartCAD older than the one that reads it leaves it unread.
+        "measurements": measured,
+        # Said of every run, found anything or not: a note, which PartCAD logs
+        # as INFO, rather than a warning, since a run that went fine has given
+        # the reader nothing to act on.
+        "notes": [
+            "Flow rate %.4g m^3/s (%.4g L/min), mean outlet speed %.4g m/s, peak speed %.4g m/s, Reynolds number "
+            "%.3g, driven by %s, over %d cells%s"
+            % (
+                flow,
+                flow * 60000.0,
+                mean_speed,
+                peak_speed,
+                reynolds,
+                applied,
+                len(speeds),
+                ", steady after %d iterations" % iterations if iterations is not None else "",
+            )
+        ],
+    }
+
+
+def _measurements(flow, peak_speed, pressure_drop, outlet_area, density, viscosity):
+    """The numbers of a run, by the names PartCAD reads them under ('partcad.cae.MEASUREMENTS').
+
+    Everything in SI, which is what OpenFOAM works in and what PartCAD states a
+    flow in, so nothing is converted: `flow` the volume leaving in m^3/s,
+    `peak_speed` in m/s, `pressure_drop` in Pa -- already multiplied back by
+    the density -- `outlet_area` in m^2, `density` in kg/m^3 and `viscosity`
+    the dynamic one, in Pa*s. A name with nothing honest behind it is left
+    out rather than reported as nought: no outlet area is no mean speed and no
+    Reynolds number, and a pressure the solver wrote on no inlet or on no
+    outlet is no pressure drop.
+    """
+    measured = {"flow_rate": float(flow)}
+    if peak_speed is not None:
+        measured["peak_speed"] = float(peak_speed)
+    if outlet_area > 0:
+        mean_speed = flow / outlet_area
+        measured["mean_speed"] = float(mean_speed)
+        measured["reynolds"] = float(_reynolds(mean_speed, outlet_area, density, viscosity))
+    if pressure_drop is not None:
+        measured["pressure_drop"] = float(pressure_drop)
+    return measured
+
+
+def _reynolds(mean_speed, outlet_area, density, viscosity):
+    """The Reynolds number at the outlets, across the diameter of a circle of their area.
+
+    The one formula every PartCAD flow implementation states it by, so that a
+    validation's `reynolds` is the same number whichever of them answered: for
+    a round bore that diameter is the bore's own, and for any other outlet it
+    is a length of the right size.
+    """
+    return density * abs(mean_speed) * math.sqrt(4.0 * outlet_area / math.pi) / viscosity
+
+
+def _validity(iterations, reynolds, request):
+    """What says the numbers cannot be trusted, as findings.
+
+    None of them names a `limit`, deliberately: a flow that did not settle has
+    no steady-state numbers to hold a limit against, and a flow past what a
+    laminar model represents has laminar numbers for a flow that is not, so a
+    part's `validation:` cannot stand in for either -- PartCAD fails the
+    scenario over them whatever it says.
+    """
+    findings = []
     if iterations is None:
         findings.append(
             {
@@ -156,30 +267,11 @@ def _analyse(path, request):
                 ),
             }
         )
-    findings.extend(_verdict(peak_speed, flow, request))
-
-    applied = ", ".join("%.4g Pa" % value for value in pressures.values())
-    return {
-        "success": True,
-        "findings": findings,
-        "warnings": [
-            "Flow rate %.4g m^3/s (%.4g L/min), mean outlet speed %.4g m/s, peak speed %.4g m/s, Reynolds number "
-            "%.3g, driven by %s, over %d cells%s"
-            % (
-                flow,
-                flow * 60000.0,
-                mean_speed,
-                peak_speed,
-                reynolds,
-                applied,
-                len(speeds),
-                ", steady after %d iterations" % iterations if iterations is not None else "",
-            )
-        ],
-    }
+    return findings
 
 
 def _nothing_covered(record):
+    """A condition that landed on nothing: with no `limit`, since the flow solved is not the one asked about."""
     return {
         "severity": WARNING,
         "message": (
@@ -192,7 +284,13 @@ def _nothing_covered(record):
 
 
 def _verdict(peak_speed, flow, request):
-    """What the numbers mean, as findings: thresholds the package configured."""
+    """What the numbers mean, as findings: thresholds the package configured.
+
+    Each finding names the parameter that decided it, as `limit`: a part that
+    states a `validation:` has replaced these with limits of its own, and
+    PartCAD does not fail it over one of them. What says the numbers cannot be
+    trusted is '_validity()', and names none.
+    """
     findings = []
     limit = request.get("max_velocity")
     if limit is not None and peak_speed > float(limit):
@@ -201,6 +299,7 @@ def _verdict(peak_speed, flow, request):
                 "severity": WARNING,
                 "message": "The flow reaches %.3g m/s, past the %.3g m/s it is allowed." % (peak_speed, float(limit)),
                 "where": "peak speed",
+                "limit": "max_velocity",
             }
         )
     minimum = request.get("min_flow_rate")
@@ -210,12 +309,19 @@ def _verdict(peak_speed, flow, request):
                 "severity": WARNING,
                 "message": "The part passes %.4g m^3/s, short of the %.4g m^3/s it has to." % (flow, float(minimum)),
                 "where": "flow rate",
+                "limit": "min_flow_rate",
             }
         )
     return findings
 
 
 def _iterations(log):
+    """How many iterations simpleFoam took to settle, or None when it ran out of them first.
+
+    simpleFoam says so when every residual of 'residualControl' is below its
+    bound, and stops there; one that reaches 'endTime' instead stops just the
+    same, exit code and all, and only the absence of this line tells them apart.
+    """
     match = re.search(r"SIMPLE solution converged in (\d+) iterations", log)
     return int(match.group(1)) if match else None
 
