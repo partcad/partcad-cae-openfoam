@@ -6,9 +6,10 @@
 #
 # A `cae:` file type differs from an export or a render in three ways:
 #
-#   * `extension:` is required. Which model format an analysis writes is the
-#     implementation's decision; this one writes binary glTF, because the result
-#     is a 3D field and glTF is what the Digital Thread turns and zooms.
+#   * `extension:` is required. Which model format an analysis hands back is the
+#     implementation's decision; this one's is binary glTF, because the result
+#     is a 3D field and glTF is what the Digital Thread turns and zooms. PartCAD
+#     writes it, coloured, from the result the script hands over as values.
 #   * The implementation is handed the part's boundary conditions: `analysis`,
 #     the `cfd:` keys (`load` in newtons, `outlet`, `fix`), and `boundary` -- the
 #     ports each condition landed on, with the faces of the part each covers.
@@ -19,6 +20,14 @@
 #     README's "What `cfd` measures").
 
 name: //pub/feature/cae/openfoam
+# The release whose sandbox has the record writer, the shared verdicts and the
+# result record the script imports ('cae_support', 'record'): what each run
+# keeps, how its numbers are judged, and its result as values PartCAD colours.
+# See 'keeps:' below. 0.10.86 to 0.10.95 were published without them, and an
+# older one has no such module to import, so this branch reaches the one other
+# packages track only once 0.10.96 is published - checked again when it merges:
+# a release cut before then moves it.
+partcad: ">=0.10.96"
 desc: |
   Steady, laminar, incompressible flow analysis, by
   [OpenFOAM](https://www.openfoam.com/).
@@ -26,8 +35,9 @@ desc: |
   The part is the fluid volume. Its inlets are driven by a pressure (the `load:`
   of the port over the area its sketch covers), its outlets are held at the
   reference pressure, and every other surface is a no-slip wall. The result is
-  the boundary coloured by pressure, and the flow rate, speeds, pressure drop
-  and Reynolds number as measurements.
+  the velocity and the pressure on the part's boundary, cell by cell, as values
+  PartCAD colours; the flow rate, speeds, pressure drop and Reynolds number as
+  measurements; and the OpenFOAM case itself, kept for `pc cae export`.
 
 # What the script imports. Declared even though the image carries them, because
 # `dockerImage` says where the analysis runs *best*, not where it runs at all: a
@@ -43,7 +53,8 @@ pythonRequirements:
 
 cae:
   cfd:
-    desc: Steady laminar incompressible flow through the part, as a glTF coloured by pressure plus findings.
+    desc: Steady laminar incompressible flow through the part - the velocity and the pressure on its boundary, cell by cell - plus findings.
+    nickname: OpenFOAM
     path: cfd_openfoam.py
     extension: glb
     # Where the analysis runs best, and the reason this package can promise to
@@ -55,6 +66,16 @@ cae:
     # seconds: a flow is the slowest analysis there is, and the client's default
     # is five minutes. PartCAD announces this window while the analysis runs.
     timeout: 1800
+
+    # What a run keeps of what OpenFOAM read and wrote, by type, for
+    # 'pc cae export -t <type>': each exactly as the run left it, rather than
+    # deleted with its temporary directory. Declared here so that an export
+    # knows which types it can ask for before anything runs; the script keeps
+    # both, before the case goes ('openfoam_common.keep'). The case is a
+    # directory, kept whole and handed out as one.
+    keeps:
+      case: {directory: true, desc: "The OpenFOAM case simpleFoam solved, whole: its dictionaries, the polyhedral mesh, every field it wrote and each application's log"}
+      msh: {desc: "The tetrahedral mesh gmsh made of the part, each condition's surfaces a named group, as gmshToFoam read it"}
 
     # Every field below is a parameter of this implementation, handed to the
     # script as it stands. A package re-tunes any of them in a `cae:` section of
@@ -98,5 +119,12 @@ cae:
     # too fast to be laminar: a speed past which the geometry is not doing what
     # it was meant to (m/s), and, when set, a flow rate the part has to reach
     # (m^3/s).
+    #
+    # `max_velocity` is also the limit the result carries on its velocity, with
+    # the peak speed it was judged by. What the colours of a picture stand for
+    # is the picture's to say, not this implementation's:
+    # 'pc cae render --field velocity --range allowable' draws red at it. (Four
+    # FEA packages took a 'scale_to_allowable' that made that range part of
+    # the key of a run; this one never did, and none does now.)
     max_velocity: 50.0
     # min_flow_rate: 1.0e-6

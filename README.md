@@ -54,7 +54,10 @@ is exactly as large as its sketch. A port with no sketch covers the face it lies
 
 What comes back:
 
-* `<part>.cfd.glb`, the part's boundary coloured by pressure, which the Digital Thread's CFD tab shows;
+* **the result**, as values: the velocity and the pressure on the part's boundary, which PartCAD colours -
+  `<part>.cfd.glb`, coloured by pressure, is PartCAD's picture of it, which the Digital Thread's CFD tab
+  shows, and `pc cae render` draws any other (see [The result](#the-result));
+* **the case**, kept for `pc cae export` (see [What a run keeps](#what-a-run-keeps));
 * **measurements**, the numbers a part's `validation:` reads (see [below](#what-cfd-measures));
 * a summary line, logged as a note (INFO) rather than a warning -- flow rate, mean outlet speed, peak
   speed, Reynolds number, the pressure each inlet was driven at, cell count, iterations to a steady
@@ -112,6 +115,73 @@ the same: a flow that did not settle within `iterations`, a flow too fast for a 
 covers no surface of the part, or a surface of the mesh that matches no face of it. The measurements are
 reported either way.
 
+### How its numbers are judged
+
+The findings are PartCAD's own verdicts (`cae_support` in PartCAD's wrappers), which every solver package
+shares: the flow passes `max_velocity` or falls short of `min_flow_rate`, it did not settle, it is likely
+turbulent, a port covers no surface, a surface of the mesh matches no face. Each says what this package always
+said, word for word, and carries the numbers that decided it besides (`kind`, `quantity`, `peak`,
+`threshold`, `unit`, and for the speed `at`, the centre of the fastest cell in the part's millimetres). One
+change is deliberate: a peak speed, a flow rate or a Reynolds number that is not a finite number - a solve that
+diverged - is an error of its own, "its answer cannot be judged", where every check used to pass it.
+
+### The result
+
+The analysis draws nothing. What a run worked out goes into PartCAD's record of it as **values** - the
+part's boundary surface, in metres, and on it each field with its name, unit and kind, and the limit it was
+judged against with the peak it reached - and PartCAD colours it: the model `pc cae cfd` hands back, the IDE's
+Analysis tab and a qualification's picture are PartCAD's colouring of the field the result shows by default,
+the pressure, and `pc cae render` colours it again for whatever is asked, without running OpenFOAM again:
+
+```shell
+pc cae render --cfd -t png :pipe                                  # the pressure, with its colour bar in Pa
+pc cae render --cfd -t png --field velocity :pipe                 # the speed, in m/s
+pc cae render --cfd -t png --field velocity --range allowable :pipe   # red at max_velocity
+pc cae export --cfd -t vtu :pipe                                  # both fields, for ParaView
+```
+
+| Field | Unit | Kind | What it is |
+| --- | --- | --- | --- |
+| `pressure` | Pa | scalar, per face | the static pressure relative to the outlets, which are held at nought: simpleFoam's kinematic `p` times `density`; what a picture shows unless asked otherwise |
+| `velocity` | m/s | vector, per face | the flow's velocity, a picture showing its magnitude |
+
+OpenFOAM has a value in every cell and none at a point, so both are handed over **per face**: one value per
+triangle of the boundary surface, the value of the cell behind it - the picture this package always drew -
+rather than made up at the points. They are values of the cells next to the boundary, so a wall shows the
+speed of the fluid beside it rather than the nought of no-slip. There is no volume in the result: OpenFOAM's
+cells are polyhedra, which a result holds no shape for, so a section cuts the surface alone. `vtu` is not a
+file OpenFOAM keeps: PartCAD writes it from the result, the surface with both fields as cell data.
+
+Its one limit is `max_velocity`, against the peak speed - over every cell, inside the part as well as at its
+boundary, so it can be higher than the fastest face a picture shows - and where that fastest cell is. The flow
+rate's floor and the Reynolds number's bound are judged too, and said in the findings and the measurements,
+but are no limit of the result: neither is a field of it. A field with a value that is not a finite number in
+a cell at the boundary - a run that diverged there - is left out of the result, and said in the run's notes.
+There is no `scale_to_allowable`: this package never took one, and the FEA packages that did no longer do -
+the range a picture is drawn over is the picture's (`--range allowable`), not part of the key of a run.
+
+### What a run keeps
+
+A run also keeps what OpenFOAM read and wrote, for the next tool - ParaView, simpleFoam run again by hand, a
+report - in PartCAD's record of the run, rather than deleting it with its temporary directory. Each is handed
+out exactly as the run left it:
+
+```shell
+pc cae export --cfd -t case :pipe          # pipe.cfd.case/: the whole case
+pc cae export --cfd -t msh -O out :pipe    # out/pipe.cfd.msh: the mesh gmsh made
+```
+
+| type | what it is |
+| --- | --- |
+| `case` | the OpenFOAM case simpleFoam solved, a directory, whole: `system/` and `constant/` with the polyhedral mesh, `0/` and the time it settled at, and `log.gmshToFoam`, `log.polyDualMesh`, `log.simpleFoam` |
+| `msh` | the tetrahedral mesh gmsh made of the part, each condition's surfaces a named group, as gmshToFoam read it - the case's own `part.msh`, which the record holds once |
+
+The file type declares both under `keeps:` in `partcad.yaml`, so a type it does not keep is refused before
+anything runs, naming the ones it does. A record is cached with the run, so exporting a kept type of a run
+that has not changed runs nothing; so does `-t vtu`. It takes a PartCAD whose sandbox has the record writer,
+the result record and the shared verdicts: this package's `partcad:` floor, 0.10.96. A run with a result to
+hand over and no record to write it into - a PartCAD older than that - fails, saying so.
+
 ### The pipeline
 
 1. gmsh meshes the part into tetrahedra, each condition's faces a named group and the rest `walls`
@@ -121,7 +191,9 @@ reported either way.
    tetrahedra is poor: 13% low on the example pipe's flow rate, against 0.4% on the dual of the same
    mesh.
 4. `simpleFoam` marches to a steady state (SIMPLEC, laminar).
-5. The result is read back from the case's ASCII files -- no OpenFOAM library in Python.
+5. The result is read back from the case's ASCII files -- no OpenFOAM library in Python -- and handed
+   to PartCAD as values in the run's record, with the case and the mesh kept beside it, before the
+   case's temporary directory goes.
 
 ### Measured
 
@@ -190,19 +262,31 @@ pin; the `Image` workflow refuses to build if the two disagree, and publishes `<
 ## Tests
 
 ```shell
-pytest
+pytest                                        # beside an installed partcad
+PARTCAD_WRAPPERS=../partcad/src/partcad/wrappers pytest   # or a checkout's wrappers
 ```
 
-beside an installed `partcad` (the script imports PartCAD's sandbox helpers; `conftest.py` finds them).
-The readers, the face areas and the area-weighted means they make, the case writer, the measurements in
-their names and units (and left out when there is nothing to say), every threshold's finding naming its
-`limit` and every other naming none, and the messages a machine without OpenFOAM gets are checked
-everywhere. Where OpenFOAM, gmsh and build123d are all present, the example pipe is solved and its
-measurements compared with Hagen-Poiseuille, and solved again with too few iterations to settle, which has
-to be a finding with no `limit`; elsewhere those two are skipped.
+The script imports PartCAD's sandbox helpers - `cae_support`, its record writer and, for the tests, the
+result reader `cae_result` - which `conftest.py` finds in `$PARTCAD_WRAPPERS` or in the `partcad` installed
+beside the tests; the tests of the verdicts and of the result skip, saying so, without them. CI runs the suite
+(`.github/workflows/test.yml`) against PartCAD's `devel` wrappers, with Ubuntu's OpenFOAM, gmsh and build123d
+installed, so that nothing in it is skipped there.
 
-To keep a case for inspection, set `PARTCAD_OPENFOAM_CASE` to an empty directory before the daemon
-starts: the analysis writes its case there instead of into a temporary directory.
+The readers (a diverged value read as one, keeping its place), the face areas and the area-weighted means they
+make, the case writer, the measurements in their names and units (and left out when there is nothing to say),
+every finding in the words this package always used, every threshold's finding naming its `limit` and every
+other naming none, a peak that is not a number refused, and the messages a machine without OpenFOAM gets are
+checked everywhere. So is the result, from a canned case - two cells, their velocity and kinematic pressure as
+simpleFoam writes them - kept and handed over with PartCAD's own record writer and read back with PartCAD's
+reader: the case kept whole and the mesh once, each field per face in its unit, the limit with its peak and
+where it is, the default, a field that is not finite left out and said, and a run with no record refused.
+Where OpenFOAM, gmsh and build123d are all present, the example pipe is solved and its measurements compared
+with Hagen-Poiseuille, its record and result checked, and solved again with too few iterations to settle,
+which has to be a finding with no `limit`; elsewhere those two are skipped.
+
+Every run keeps its case in its record (see [What a run keeps](#what-a-run-keeps)). To keep one outside
+PartCAD as well, set `PARTCAD_OPENFOAM_CASE` to an empty directory before the daemon starts: the analysis
+writes its case there instead of into a temporary directory.
 
 ## License
 

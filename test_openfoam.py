@@ -7,18 +7,23 @@
 
 Most of it can be checked without: the readers are ASCII parsing of a format
 with two spellings of the same list, which is the part most likely to be quietly
-wrong; the case writer is text; and a machine with no OpenFOAM, or the other
-lineage of it, has to be told what to do rather than shown a traceback.
+wrong; the case writer is text; the result a run hands PartCAD is built from a
+canned case and read back with PartCAD's own reader; and a machine with no
+OpenFOAM, or the other lineage of it, has to be told what to do rather than
+shown a traceback.
 
 The last two tests are the analysis itself, on the example's pipe: its
-measurements against Hagen-Poiseuille, and a solve given too few iterations to
-settle. They run where OpenFOAM, gmsh and build123d all are -- in this
-package's image, or on a workstation that has them -- and are skipped elsewhere.
+measurements against Hagen-Poiseuille and the record it leaves, and a solve
+given too few iterations to settle. They run where OpenFOAM, gmsh and build123d
+all are -- in this package's image, on a workstation that has them, and in CI
+(`.github/workflows/test.yml`) -- and are skipped elsewhere.
 
-Run with `pytest` from this directory, beside an installed `partcad` (for the
-sandbox helpers the script imports; see `conftest.py`).
+Run with `pytest` from this directory, beside an installed `partcad` or with
+`PARTCAD_WRAPPERS` naming a checkout's `src/partcad/wrappers` (for the sandbox
+helpers the script imports; see `conftest.py`).
 """
 
+import json
 import math
 import os
 
@@ -28,6 +33,25 @@ support = pytest.importorskip("cae_support", reason="needs a partcad with wrappe
 
 import cfd_openfoam  # noqa: E402
 import openfoam_common as foam  # noqa: E402
+
+# This package's 'partcad:' floor is the release with the shared verdicts and
+# the result record - its writer, and the reader PartCAD colours it with; the
+# tests of either need one too.
+_VERDICTS = all(hasattr(support, name) for name in ("velocity", "flow_rate", "turbulent", "flow_not_settled"))
+needs_verdicts = pytest.mark.skipif(
+    not _VERDICTS, reason="needs PartCAD's cae_support with its verdicts: install partcad, or set PARTCAD_WRAPPERS"
+)
+try:
+    import cae_result
+
+    _RESULT = _VERDICTS and hasattr(support, "Record") and hasattr(support.Record, "result")
+except ImportError:
+    _RESULT = False
+needs_result = pytest.mark.skipif(
+    not _RESULT,
+    reason="needs PartCAD's result record (record.Result, cae_result): install partcad 0.10.96 or later, or set "
+    "PARTCAD_WRAPPERS",
+)
 
 HEADER = "FoamFile\n{\n    version 2.0;\n    format ascii;\n    class %s;\n    object %s;\n}\n"
 BANNER = (
@@ -46,8 +70,12 @@ def _file(case, relative, cls, body):
 
 @pytest.fixture
 def case(tmp_path):
-    """Two cells sharing one face, every boundary face in one of two patches."""
-    root = str(tmp_path)
+    """Two cells sharing one face, every boundary face in one of two patches.
+
+    In a directory of its own, as a run's case is: a record kept beside it, in
+    'tmp_path', is not inside what it keeps.
+    """
+    root = str(tmp_path / "case")
     _file(root, "constant/polyMesh/points", "vectorField", "4\n(\n(0 0 0)\n(1 0 0)\n(0 1 0)\n(0 0 1)\n)\n")
     # The first face on one line, the second written long, the way OpenFOAM
     # writes a face of more than ten points.
@@ -58,6 +86,8 @@ def case(tmp_path):
         "3\n(\n3(0 1 2)\n4\n(\n0\n1\n3\n2\n)\n3(1 2 3)\n)\n",
     )
     _file(root, "constant/polyMesh/owner", "labelList", "3\n(\n0\n0\n1\n)\n")
+    # The one internal face, face 0, between cell 0 and cell 1.
+    _file(root, "constant/polyMesh/neighbour", "labelList", "1\n(\n1\n)\n")
     _file(
         root,
         "constant/polyMesh/boundary",
@@ -117,12 +147,40 @@ def test_patch_values_and_what_has_none(case):
     assert foam.read_patch(case, "7", "phi", "nowhere") is None
 
 
-def test_boundary_surface_paints_each_face_in_its_cell(case):
-    vertices, triangles, values = foam.boundary_surface(case, [10.0, 20.0])
-    # Face 1 (a quad, cell 0) is two triangles, face 2 (cell 1) one.
-    assert len(triangles) == 3
-    assert values == [10.0] * 4 + [20.0] * 3
-    assert len(vertices) == 7
+def test_boundary_surface_names_the_cell_behind_each_triangle(case):
+    points, triangles, cells = foam.boundary_surface(case)
+    # Face 1 (a quad, cell 0) is two triangles fanned about its first point,
+    # face 2 (cell 1) one; each point of the mesh the boundary uses is there
+    # once, where the faces share it, rather than once per face.
+    assert cells == [0, 0, 1]
+    assert points == [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0)]
+    assert triangles == [(0, 1, 2), (0, 2, 3), (1, 3, 2)]
+    # Face 2's own corners, points 1, 2 and 3 of the mesh, in its order: the winding is kept.
+    assert [points[k] for k in triangles[2]] == [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
+
+
+def test_a_value_that_is_not_a_number_keeps_its_place(case):
+    """C++ writes a diverged value as 'nan': read as one, so every value after it stays on its own cell."""
+    _file(
+        case,
+        "7/U",
+        "volVectorField",
+        "dimensions [0 1 -1 0 0 0 0];\ninternalField nonuniform List<vector> 3((nan 0 0) (0 -inf 0) (0 0 3));\n"
+        "boundaryField\n{\n}\n",
+    )
+    _file(case, "7/p", "volScalarField", "internalField nonuniform List<scalar> 3(1 -nan 2e-1);\nboundaryField\n{\n}\n")
+    velocities = foam.read_cells(case, "7", "U", 3)
+    assert math.isnan(velocities[0][0]) and velocities[1][1] == -math.inf and velocities[2] == (0.0, 0.0, 3.0)
+    p = foam.read_cells(case, "7", "p", 3)
+    assert p[0] == 1.0 and math.isnan(p[1]) and p[2] == pytest.approx(0.2)
+
+
+def test_where_a_cell_is_is_the_mean_of_its_faces_centres(case):
+    # Cell 1 owns face 2, (1/3, 1/3, 1/3) at its centre, and is the neighbour
+    # across face 0, (1/3, 1/3, 0).
+    assert foam.cell_centre(case, 1) == pytest.approx([1 / 3, 1 / 3, 1 / 6])
+    assert foam.read_neighbour(case) == [1]
+    assert foam.cell_centre(case, 7) is None
 
 
 def test_walls_are_retyped_and_nothing_else(case):
@@ -270,12 +328,14 @@ def test_the_reynolds_number_is_the_one_every_flow_implementation_states():
         ({"max_velocity": 50, "min_flow_rate": 1e-6}, 0.04, 1e-7, "min_flow_rate"),
     ],
 )
+@needs_verdicts
 def test_every_finding_of_a_threshold_names_it(request_, peak_speed, flow, limit):
     """What lets a part's own 'validation:' replace it: PartCAD does not fail a validated part over a 'limit'."""
     findings = cfd_openfoam._verdict(peak_speed, flow, request_)
     assert [finding["limit"] for finding in findings] == [limit]
 
 
+@needs_verdicts
 def test_a_finding_that_says_the_numbers_cannot_be_trusted_names_no_limit():
     """Not settling, a flow past laminar, a port on nothing: each fails a part whatever its validation says."""
     findings = cfd_openfoam._validity(None, 5000.0, {"iterations": 10})
@@ -285,6 +345,79 @@ def test_a_finding_that_says_the_numbers_cannot_be_trusted_names_no_limit():
     findings.append(cfd_openfoam._nothing_covered({"port": "inlet"}))
     assert not any("limit" in finding for finding in findings)
     assert cfd_openfoam._validity(139, 1.78, {}) == []
+    # A Reynolds number nobody could work out - no outlet area - is no finding.
+    assert cfd_openfoam._validity(139, None, {}) == []
+
+
+# What this package said before its findings were PartCAD's shared verdicts
+# ('cae_support'), word for word: moving onto them changed no message, only
+# added the numbers that decided each.
+SAID_BEFORE = {
+    "velocity": "The flow reaches 80 m/s, past the 50 m/s it is allowed.",
+    "flow_rate": "The part passes 1e-07 m^3/s, short of the 1e-06 m^3/s it has to.",
+    "not_settled": (
+        "The flow did not settle within 10 iterations, so these numbers are not a steady state. "
+        "Raise 'iterations', or refine the mesh where the flow turns."
+    ),
+    "turbulent": (
+        "The flow is likely turbulent (Reynolds number about 5000, past 2300), and this analysis is "
+        "laminar: the flow rate it reports is not what a turbulent flow would carry."
+    ),
+    "nothing_covered": (
+        "The port covers no surface of the part, so the condition on it did nothing. Draw its interface "
+        "with a sketch that lies on a face -- a circle of the bore's radius for a pipe's end -- or place "
+        "the port on the face."
+    ),
+    "unmatched": "2 surface(s) of the mesh match no face of the part and are treated as walls",
+}
+
+
+@needs_verdicts
+def test_the_shared_verdicts_say_what_this_package_always_said():
+    speed, flow = cfd_openfoam._verdict(80.0, 1e-7, {"max_velocity": 50, "min_flow_rate": 1e-6}, at=[0, 0, 1.5])
+    assert (speed["severity"], speed["message"], speed["where"], speed["limit"]) == (
+        "warning",
+        SAID_BEFORE["velocity"],
+        "peak speed",
+        "max_velocity",
+    )
+    # With the numbers that decided it, and where the peak is.
+    assert (speed["peak"], speed["threshold"], speed["unit"], speed["at"]) == (80.0, 50.0, "m/s", [0.0, 0.0, 1.5])
+    assert (flow["severity"], flow["message"], flow["where"], flow["limit"]) == (
+        "warning",
+        SAID_BEFORE["flow_rate"],
+        "flow rate",
+        "min_flow_rate",
+    )
+    settled, turbulent = cfd_openfoam._validity(None, 5000.0, {"iterations": 10})
+    assert (settled["severity"], settled["message"]) == ("warning", SAID_BEFORE["not_settled"])
+    assert (turbulent["severity"], turbulent["message"]) == ("warning", SAID_BEFORE["turbulent"])
+    covered = cfd_openfoam._nothing_covered({"interface_label": "pipe-inlet"})
+    assert (covered["severity"], covered["message"], covered["where"]) == (
+        "warning",
+        SAID_BEFORE["nothing_covered"],
+        "pipe-inlet",
+    )
+    unmatched = support.unmatched_surfaces(2)
+    assert (unmatched["severity"], unmatched["message"]) == ("info", SAID_BEFORE["unmatched"])
+    assert support.unmatched_surfaces(0) is None
+
+
+@needs_verdicts
+def test_a_peak_speed_that_is_not_a_number_cannot_be_judged():
+    """Where a NaN used to pass every limit, it is an error of its own - a deliberate change of verdict."""
+    (finding,) = cfd_openfoam._verdict(float("nan"), 1e-6, {"max_velocity": 50})
+    assert finding["severity"] == "error"
+    assert "cannot be judged" in finding["message"] and "limit" not in finding
+    # A run with no cells has no peak at all, and nothing to say of one.
+    assert cfd_openfoam._verdict(None, 1e-6, {"max_velocity": 50}) == []
+
+
+def test_the_peak_is_the_fastest_cell_and_a_speed_that_is_not_a_number_makes_it_none():
+    assert cfd_openfoam._peak([0.5, 2.0, 1.0]) == (2.0, 1)
+    peak, cell = cfd_openfoam._peak([0.5, float("nan"), 1.0])
+    assert math.isnan(peak) and cell is None
+    assert cfd_openfoam._peak([]) == (None, None)
 
 
 def test_a_run_that_ran_out_of_iterations_is_told_from_one_that_settled():
@@ -292,6 +425,203 @@ def test_a_run_that_ran_out_of_iterations_is_told_from_one_that_settled():
     settled = "Time = 139\n...\n\nSIMPLE solution converged in 139 iterations\n\nEnd\n"
     assert cfd_openfoam._iterations(settled) == 139
     assert cfd_openfoam._iterations("Time = 3\n...\nExecutionTime = 0.2 s\n\nEnd\n") is None
+
+
+# --------------------------------------------------------------------------- #
+# What a run leaves: the case and the mesh, and the result as values          #
+# --------------------------------------------------------------------------- #
+
+
+def _solved(case, velocity="(1 0 0) (0 2 0)", pressure="0.1 0.2"):
+    """The canned case as simpleFoam leaves it at time 7, read back as 'cfd_openfoam' reads it, with its mesh file.
+
+    Kinematic pressure, as simpleFoam writes it: 0.1 and 0.2 m^2/s^2 in the two
+    cells, which a fluid of 900 kg/m^3 makes 90 and 180 Pa.
+    """
+    _file(
+        case,
+        "7/U",
+        "volVectorField",
+        "dimensions [0 1 -1 0 0 0 0];\ninternalField nonuniform List<vector> 2(%s);\nboundaryField\n{\n}\n"
+        % velocity,
+    )
+    _file(
+        case,
+        "7/p",
+        "volScalarField",
+        "dimensions [0 2 -2 0 0 0 0];\ninternalField nonuniform List<scalar> 2(%s);\nboundaryField\n{\n}\n"
+        % pressure,
+    )
+    with open(os.path.join(case, "part.msh"), "w") as f:
+        f.write("$MeshFormat\n2.2 0 8\n$EndMeshFormat\n")
+    velocities = foam.read_cells(case, "7", "U", 2)
+    pressures = [value * 900.0 for value in foam.read_cells(case, "7", "p", 2)]
+    peak, cell = cfd_openfoam._peak([math.sqrt(sum(c * c for c in v)) for v in velocities])
+    at = [c * 1000.0 for c in foam.cell_centre(case, cell)] if cell is not None else None
+    return velocities, pressures, peak, at
+
+
+def _written(case, record, request, notes, **solved):
+    """What a run of the canned case keeps and hands over, read back as PartCAD reads it: '(manifest, loaded)'."""
+    velocities, pressures, peak, at = _solved(case, **solved)
+    kept = foam.keep(
+        {"record": str(record)},
+        case,
+        os.path.join(case, "part.msh"),
+        result=lambda kept: cfd_openfoam._result(kept, case, velocities, pressures, peak, at, request, notes),
+    )
+    manifest = json.loads((record / "record.json").read_text())
+    assert sorted(manifest["kept"]) == kept
+    assert manifest["result"] == "result.glb"
+    return manifest, cae_result.load((record / "result.glb").read_bytes())
+
+
+def _cell_data(loaded, name):
+    """A field's numbers as PartCAD's 'vtu' export writes them, in the part's frame: per triangle, in its order."""
+    vtu = cae_result.vtu_bytes(loaded).decode()
+    data = vtu[vtu.index("<CellData>") :]
+    data = data[data.index('Name="%s"' % name) :]
+    return [float(v) for v in data[data.index(">") + 1 : data.index("</DataArray>")].split()]
+
+
+@needs_result
+def test_a_run_keeps_its_case_whole_and_its_mesh(case, tmp_path):
+    record = tmp_path / "record"
+    manifest, _loaded = _written(case, record, {}, [])
+    # The mesh file is in the case, where gmshToFoam read it, and is kept as
+    # its own type where the case has it rather than copied a second time.
+    assert manifest["kept"] == {"case": ["case"], "msh": ["case/part.msh"]}
+    assert not (record / "part.msh").exists()
+    # The whole case, as the run left it - the mesh, the times, the dictionaries.
+    for relative in ("constant/polyMesh/points", "constant/polyMesh/neighbour", "7/U", "7/p", "0", "3"):
+        assert (record / "case" / relative).exists(), relative
+    assert (record / "case" / "part.msh").read_text().startswith("$MeshFormat")
+
+
+@needs_result
+def test_a_mesh_file_outside_the_case_is_kept_as_it_is(case, tmp_path):
+    msh = tmp_path / "elsewhere.msh"
+    msh.write_text("$MeshFormat\n2.2 0 8\n$EndMeshFormat\n")
+    record = tmp_path / "record"
+    assert foam.keep({"record": str(record)}, case, str(msh)) == ["case", "msh"]
+    assert json.loads((record / "record.json").read_text())["kept"]["msh"] == ["elsewhere.msh"]
+    assert (record / "elsewhere.msh").is_file()
+
+
+@needs_result
+def test_the_velocity_and_the_pressure_are_handed_over_per_face_in_m_s_and_pa(case, tmp_path):
+    notes = []
+    _manifest, loaded = _written(case, tmp_path / "record", {"max_velocity": 50.0}, notes)
+    assert not notes and not loaded.problems
+    assert {name: (f["unit"], f["kind"], f["location"]) for name, f in loaded.fields.items()} == {
+        "velocity": ("m/s", "vector", "face"),
+        "pressure": ("Pa", "scalar", "face"),
+    }
+    # What simpleFoam's kinematic 'p' is, said where a legend reads it.
+    assert loaded.field("pressure")["quantity"] == "static pressure relative to the outlets (kinematic p times density)"
+    assert loaded.field("velocity")["quantity"] == "velocity"
+    # The boundary surface: four points of the mesh, each once, in metres; three triangles.
+    assert loaded.count == 4 and len(loaded.triangles) == 9
+    # A value per triangle, its cell's: the quad's two triangles are cell 0's, the last cell 1's.
+    assert cae_result.scalars(loaded, "pressure", 0) == pytest.approx([90.0, 90.0, 180.0])
+    assert cae_result.scalars(loaded, "velocity", 0) == pytest.approx([1.0, 1.0, 2.0])
+    # The vectors as OpenFOAM wrote them, in the part's frame, once read back.
+    assert _cell_data(loaded, "velocity") == pytest.approx([1, 0, 0, 1, 0, 0, 0, 2, 0])
+    # What a picture shows unless asked: the pressure, as this package always drew.
+    assert loaded.default == {"field": "pressure", "range": "auto"}
+    # One step, saying nothing: a steady flow.
+    assert loaded.step_numbers() == [0]
+
+
+@needs_result
+def test_the_speed_allowed_is_the_result_s_limit_with_its_peak_and_where_it_is(case, tmp_path):
+    _manifest, loaded = _written(case, tmp_path / "record", {"max_velocity": 1.5}, [])
+    (limit,) = loaded.limits
+    assert (limit["field"], limit["unit"], limit["quantity"], limit["name"]) == (
+        "velocity",
+        "m/s",
+        "speed",
+        "speed allowed",
+    )
+    assert (limit["threshold"], limit["peak"], limit["held"]) == (1.5, 2.0, False)
+    # Cell 1, the fast one, in millimetres in the part's frame.
+    assert limit["at"] == pytest.approx([1000 / 3, 1000 / 3, 1000 / 6])
+    # 'pc cae render --range allowable' draws up to it.
+    _model, scale = cae_result.coloured(loaded, field="velocity", span="allowable")
+    assert (scale["low"], scale["high"], scale["range"]) == (0.0, 1.5, "allowable")
+
+
+@needs_result
+def test_without_max_velocity_there_is_no_limit(case, tmp_path):
+    _manifest, loaded = _written(case, tmp_path / "record", {}, [])
+    assert loaded.limits == []
+
+
+@needs_result
+def test_a_field_with_a_value_that_is_not_finite_is_left_out_and_said(case, tmp_path):
+    notes = []
+    _manifest, loaded = _written(case, tmp_path / "record", {"max_velocity": 50.0}, notes, velocity="(1 0 0) (nan 0 0)")
+    assert set(loaded.fields) == {"pressure"}
+    assert notes == [
+        "'velocity' is not a finite number in 1 of the 2 cells at the boundary, so the result is handed over without it"
+    ]
+    # A peak that is not a number is no limit's peak: nothing to say it held.
+    assert loaded.limits == []
+    assert loaded.default["field"] == "pressure"
+
+
+@needs_result
+def test_with_its_pressure_left_out_a_picture_shows_the_velocity(case, tmp_path):
+    notes = []
+    _manifest, loaded = _written(case, tmp_path / "record", {}, notes, pressure="0.1 -nan")
+    assert set(loaded.fields) == {"velocity"}
+    assert "'pressure' is not a finite number in 1 of the 2 cells" in notes[0]
+    assert loaded.default["field"] == "velocity"
+
+
+@needs_result
+def test_a_result_is_refused_without_a_record_to_write_it_into(case):
+    with pytest.raises(support.ToolFailed, match="no record to write its result into"):
+        foam.keep({}, case, os.path.join(case, "part.msh"), result=lambda kept: None)
+    # With nothing to hand over, a run outside PartCAD keeps nothing and says nothing.
+    assert foam.keep({}, case, os.path.join(case, "part.msh")) == []
+
+
+@needs_result
+def test_only_what_the_run_wrote_is_kept(case, tmp_path):
+    """A run that wrote no mesh file keeps none: the type is said to be missing when it is asked for, not faked."""
+    kept = foam.keep({"record": str(tmp_path / "record")}, case, os.path.join(case, "part.msh"))
+    assert kept == ["case"]
+
+
+def _declaration():
+    import yaml
+
+    return yaml.safe_load(open(os.path.join(os.path.dirname(__file__), "partcad.yaml")))
+
+
+def test_the_kept_types_are_declared_the_case_as_a_directory():
+    keeps = _declaration()["cae"]["cfd"]["keeps"]
+    assert sorted(keeps) == sorted([foam.CASE, foam.MSH])
+    assert keeps["case"]["directory"] is True
+    assert all(spec["desc"] for spec in keeps.values())
+
+
+def test_scale_to_allowable_is_no_parameter_and_the_type_has_a_nickname():
+    cfd = _declaration()["cae"]["cfd"]
+    assert "scale_to_allowable" not in cfd
+    assert cfd["nickname"] == "OpenFOAM"
+
+
+def test_partcad_floor_is_the_release_with_records_and_shared_verdicts():
+    assert _declaration()["partcad"] == ">=0.10.96"
+
+
+def test_no_model_is_drawn_here():
+    """PartCAD colours the result: the package's own glTF writer is gone, and so is every call of it."""
+    for name in ("cfd_openfoam.py", "openfoam_common.py"):
+        source = open(os.path.join(os.path.dirname(__file__), name)).read()
+        assert "write_glb" not in source, name
 
 
 def _openfoam_here():
@@ -333,15 +663,19 @@ BORE = math.pi * 0.005**2
 DRIVE = 0.005 / BORE
 
 
+@needs_result
 @pytest.mark.skipif(not _openfoam_here(), reason="needs OpenFOAM")
 def test_the_example_pipe_reads_hagen_poiseuille(tmp_path):
     """5 mN through a 10x100 mm bore of a light oil: 1.5625 mL/s, laminar."""
-    request = _pipe()
+    record = tmp_path / "record"
+    # With the speed this package's partcad.yaml allows, as PartCAD hands it over.
+    request = _pipe(record=str(record), max_velocity=50.0)
     path = str(tmp_path / "pipe.cfd.glb")
     result = cfd_openfoam.process(path, request)
     assert result["success"], result.get("exception")
     assert result["findings"] == []
-    assert os.path.getsize(path) > 0
+    # PartCAD writes the model from the record; the script draws nothing.
+    assert not os.path.exists(path)
 
     measured = result["measurements"]
     assert set(measured) == {"flow_rate", "peak_speed", "mean_speed", "pressure_drop", "reynolds"}
@@ -359,12 +693,45 @@ def test_the_example_pipe_reads_hagen_poiseuille(tmp_path):
     # The summary says the same numbers, as a note: a run that went fine is not a warning.
     assert not result.get("warnings")
     assert "Flow rate %.4g m^3/s" % measured["flow_rate"] in result["notes"][0]
+    assert len(result["notes"]) == 1
+
+    # What it keeps: the case, whole - its mesh, the steady state it reached
+    # and each application's log - and gmsh's mesh.
+    manifest = json.loads((record / "record.json").read_text())
+    assert manifest["kept"] == {"case": ["case"], "msh": ["case/part.msh"]}
+    case = record / "case"
+    for relative in ("system/controlDict", "constant/polyMesh/faces", "0/U", "log.simpleFoam", "log.polyDualMesh"):
+        assert (case / relative).is_file(), relative
+    assert [entry for entry in os.listdir(case) if entry not in ("0", "constant", "system") and entry[0].isdigit()]
+
+    # And what it worked out, as PartCAD reads it back.
+    loaded = cae_result.load((record / "result.glb").read_bytes())
+    assert not loaded.problems
+    assert {name: (f["unit"], f["kind"], f["location"]) for name, f in loaded.fields.items()} == {
+        "velocity": ("m/s", "vector", "face"),
+        "pressure": ("Pa", "scalar", "face"),
+    }
+    assert loaded.default == {"field": "pressure", "range": "auto"}
+    # On the boundary, from the inlet's drive down to the outlet's nought; in Pa, not over the density.
+    pressure = cae_result.scalars(loaded, "pressure", 0)
+    assert max(pressure) == pytest.approx(DRIVE, rel=0.1) and min(pressure) == pytest.approx(0.0, abs=0.1 * DRIVE)
+    # The surface is the bore's, in metres: 10 mm across, 100 mm long.
+    xs, zs = loaded.points[0::3], loaded.points[1::3]
+    assert max(xs) - min(xs) == pytest.approx(0.01, rel=0.02) and max(zs) - min(zs) == pytest.approx(0.1, rel=1e-6)
+    # The speed allowed, with the peak the verdict judged and where it is: on
+    # the axis, inside the bore, in millimetres.
+    (limit,) = loaded.limits
+    assert (limit["field"], limit["threshold"], limit["held"]) == ("velocity", 50.0, True)
+    assert limit["peak"] == pytest.approx(measured["peak_speed"])
+    x, y, z = limit["at"]
+    assert math.hypot(x, y) < 5.0 and -50.0 < z < 50.0
 
 
+@needs_result
 @pytest.mark.skipif(not _openfoam_here(), reason="needs OpenFOAM")
 def test_a_flow_that_did_not_settle_is_a_finding_no_validation_overrules(tmp_path):
     """Three iterations are not a steady state: said so with no 'limit', and the numbers reported all the same."""
-    request = _pipe(mesh_size=0.03, iterations=3)
+    request = _pipe(mesh_size=0.03, iterations=3, record=str(tmp_path / "record"))
     result = cfd_openfoam.process(str(tmp_path / "pipe.cfd.glb"), request)
     assert result["success"], result.get("exception")
     unsettled = [finding for finding in result["findings"] if "did not settle" in finding["message"]]

@@ -24,9 +24,16 @@ applications runnable. So what is looked for is that file -- named by
 environment it produces is captured once and handed to every command. A shell
 that has already sourced it (`WM_PROJECT_DIR` set, `simpleFoam` on `PATH`) is
 used as it stands.
+
+**What a run leaves.** The case directory and the mesh gmsh made, kept in
+PartCAD's record of the run before the case is deleted ('keep'), and what the
+run worked out, as values in the same record: the boundary surface, with a
+value per triangle of it - its cell's ('boundary_surface', 'put_field'). PartCAD
+colours that; nothing here draws.
 """
 
 import glob
+import math
 import os
 import platform
 import re
@@ -229,6 +236,13 @@ def retype_patches(case, walls):
 
 _NUMBER = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
 
+# A value of a field as OpenFOAM writes one: a number, or what C++ writes for
+# one that is not -- 'nan', '-nan', 'inf'. Read as what it is, so that a cell
+# whose value diverged keeps its place in the list rather than shifting every
+# value after it onto the wrong cell; whether it can be judged or drawn is the
+# caller's to say.
+_VALUE = r"[-+]?(?:(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|[nN][aA][nN]|[iI][nN][fF](?:[iI][nN][iI][tT][yY])?)"
+
 
 def _content(path):
     """A file's text without comments and without its FoamFile header."""
@@ -300,6 +314,12 @@ def read_owner(case):
     return [int(v) for v in body.split()][:count]
 
 
+def read_neighbour(case):
+    """The cell on the other side of each internal face, which OpenFOAM numbers before every boundary face."""
+    count, body, _ = _list_after(_content(os.path.join(case, "constant", "polyMesh", "neighbour")))
+    return [int(v) for v in body.split()][:count]
+
+
 def read_boundary(case):
     """Patch name -> (type, first face, number of faces)."""
     text = _content(os.path.join(case, "constant", "polyMesh", "boundary"))
@@ -315,15 +335,15 @@ def read_boundary(case):
 
 def _values(body, vector):
     if vector:
-        return [tuple(float(v) for v in m) for m in re.findall(r"\((%s)\s+(%s)\s+(%s)\)" % ((_NUMBER,) * 3), body)]
-    return [float(v) for v in re.findall(_NUMBER, body)]
+        return [tuple(float(v) for v in m) for m in re.findall(r"\((%s)\s+(%s)\s+(%s)\)" % ((_VALUE,) * 3), body)]
+    return [float(v) for v in re.findall(_VALUE, body)]
 
 
 def read_cells(case, time, name, count):
     """A field's value in every cell, as written at 'time'."""
     text = _content(os.path.join(case, time, name))
     vector = _class_of(os.path.join(case, time, name)) == "volVectorField"
-    uniform = re.search(r"internalField\s+uniform\s+(\([^)]*\)|%s)\s*;" % _NUMBER, text)
+    uniform = re.search(r"internalField\s+uniform\s+(\([^)]*\)|%s)\s*;" % _VALUE, text)
     if uniform:
         value = _values(uniform.group(1), vector)
         return [value[0]] * count
@@ -341,7 +361,7 @@ def read_patch(case, time, name, patch):
     if not block:
         return None
     rest = text[block.end() :]
-    value = re.search(r"\bvalue\s+(uniform\s+(%s)|nonuniform\s+List<\w+>)" % _NUMBER, rest[: rest.find("}") + 1])
+    value = re.search(r"\bvalue\s+(uniform\s+(%s)|nonuniform\s+List<\w+>)" % _VALUE, rest[: rest.find("}") + 1])
     if not value:
         return None
     if value.group(2) is not None:
@@ -418,26 +438,130 @@ def latest_time(case):
     return max(times, key=float)
 
 
-def boundary_surface(case, per_cell, patches=None):
-    """The boundary of the mesh as triangles, each face in the colour of its cell.
+def boundary_surface(case, patches=None):
+    """The boundary of the mesh as triangles: '(points, triangles, cells)'.
 
-    A cell-centred solver has no value at a point of the boundary, only in the
-    cell behind it -- so each boundary face is drawn in its owner cell's value,
-    with points of its own, which is the honest picture of what was computed.
+    'points' are the mesh's own points the boundary uses, each once, in metres
+    and in the part's frame -- the mesh is the part's, scaled -- and 'triangles'
+    each boundary face fanned about its first point, as indices into them.
+    'cells' is the cell behind each triangle: the one its face belongs to. A
+    cell-centred solver has no value at a point of the boundary, only in that
+    cell, so a field on this surface is one value per triangle, its cell's --
+    which is the honest picture of what was computed, and the one this package
+    has always drawn.
     """
     points = read_points(case)
     faces = read_faces(case)
     owner = read_owner(case)
-    vertices, triangles, values = [], [], []
+    used, triangles, cells = {}, [], []
     for name, (_kind, start, count) in read_boundary(case).items():
         if patches is not None and name not in patches:
             continue
         for face_index in range(start, start + count):
-            face = faces[face_index]
-            value = per_cell[owner[face_index]]
-            base = len(vertices)
-            vertices.extend(points[k] for k in face)
-            values.extend([value] * len(face))
+            face = [used.setdefault(k, len(used)) for k in faces[face_index]]
             for k in range(1, len(face) - 1):
-                triangles.append((base, base + k, base + k + 1))
-    return vertices, triangles, values
+                triangles.append((face[0], face[k], face[k + 1]))
+                cells.append(owner[face_index])
+    return [points[k] for k in used], triangles, cells
+
+
+def cell_centre(case, cell):
+    """Where one cell is, in metres: the mean of the centres of its faces, each the mean of its points.
+
+    Near enough OpenFOAM's own cell centre -- which weighs the pyramids each
+    face makes with it by their volumes -- to say where on the part a peak is,
+    without OpenFOAM to ask.
+    """
+    points = read_points(case)
+    faces = read_faces(case)
+    mine = [k for k, owner in enumerate(read_owner(case)) if owner == cell]
+    mine += [k for k, neighbour in enumerate(read_neighbour(case)) if neighbour == cell]
+    if not mine:
+        return None
+    centres = [[sum(points[k][axis] for k in faces[f]) / len(faces[f]) for axis in range(3)] for f in mine]
+    return [sum(centre[axis] for centre in centres) / len(centres) for axis in range(3)]
+
+
+# --------------------------------------------------------------------------- #
+# What a run leaves                                                           #
+# --------------------------------------------------------------------------- #
+
+# What a run keeps, for 'pc cae export -t <type>', as the file type's 'keeps:'
+# in 'partcad.yaml' declares it: the case directory, whole -- the dictionaries,
+# the mesh OpenFOAM solved on, every time it wrote and each application's log
+# -- and the mesh gmsh made, which 'gmshToFoam' read.
+CASE = "case"
+MSH = "msh"
+
+
+def keep(request, case, msh, result=None):
+    """Keep what this run of OpenFOAM wrote in PartCAD's record of it - and its result - before the case goes.
+
+    'pc cae export -t case' then hands the case directory out as it was left,
+    for ParaView, for simpleFoam run again by hand, for a report; '-t msh' the
+    mesh gmsh made. Copied out of 'case', which is deleted when the run ends:
+    only what the run wrote is kept. 'result', handed the record, puts what the
+    run worked out into it ('record.Result'), which PartCAD colours. The types
+    kept, sorted; none where PartCAD asked for no record - run outside it -
+    which a run with a result to hand over refuses, since that record is where
+    the result goes.
+    """
+    kept = support.Record(request)
+    if not kept:
+        if result is not None:
+            raise support.ToolFailed(
+                "PartCAD handed this run no record to write its result into: this package needs a PartCAD that "
+                "colours a result itself (see 'partcad:' in its partcad.yaml)"
+            )
+        return []
+    if os.path.isdir(case):
+        kept.keep(CASE, case, name=CASE)
+    if msh and os.path.isfile(msh):
+        if CASE in kept.kept and _within(msh, case):
+            # The case holds it - gmshToFoam reads it there - and is kept whole
+            # already: named where the record has it ('case/part.msh'), rather
+            # than the same megabytes kept twice.
+            kept.keep(MSH, os.path.join(kept.directory, CASE, os.path.relpath(msh, case)))
+        else:
+            kept.keep(MSH, msh)
+    if result is not None:
+        result(kept)
+    kept.write()
+    return sorted(kept.kept)
+
+
+def _within(path, directory):
+    """Whether 'path' is under 'directory' - False where the two are on different drives."""
+    path, directory = os.path.abspath(path), os.path.abspath(directory)
+    try:
+        return path != directory and os.path.commonpath([path, directory]) == directory
+    except ValueError:
+        return False
+
+
+def _finite(value):
+    """Whether a value of a field - a number, or a vector of them - is finite throughout."""
+    if isinstance(value, (tuple, list)):
+        return all(math.isfinite(component) for component in value)
+    return math.isfinite(value)
+
+
+def put_field(result, notes, name, per_cell, cells, **said):
+    """Put field 'name' into 'result' a value per triangle - its cell's - or leave it out, said in 'notes'.
+
+    'per_cell' is the solver's value in every cell, 'cells' the cell behind
+    each triangle ('boundary_surface'). A result is written only of values it
+    can be drawn by: where a cell at the boundary holds a value that is not a
+    finite number - a run that diverged there - the field is left out and that
+    is said, rather than drawn as if it could be trusted. True when it was put.
+    """
+    behind = sorted(set(cells))
+    bad = [cell for cell in behind if not _finite(per_cell[cell])]
+    if bad:
+        notes.append(
+            "'%s' is not a finite number in %d of the %d cells at the boundary, so the result is handed over "
+            "without it" % (name, len(bad), len(behind))
+        )
+        return False
+    result.field(name, [per_cell[cell] for cell in cells], location="face", **said)
+    return True
