@@ -179,8 +179,14 @@ pc cae export --cfd -t msh -O out :pipe    # out/pipe.cfd.msh: the mesh gmsh mad
 The file type declares both under `keeps:` in `partcad.yaml`, so a type it does not keep is refused before
 anything runs, naming the ones it does. A record is cached with the run, so exporting a kept type of a run
 that has not changed runs nothing; so does `-t vtu`. It takes a PartCAD whose sandbox has the record writer,
-the result record and the shared verdicts: this package's `partcad:` floor, 0.10.96. A run with a result to
-hand over and no record to write it into - a PartCAD older than that - fails, saying so.
+the result record and the shared verdicts: this package's `partcad:` floor, the release PartCAD's change is
+merged as. A run with a result to hand over and no record to write it into - a PartCAD older than that - fails,
+saying so.
+
+Every file is kept as it was written. The logs say where the run was: each names the case's directory (the
+run's temporary one), the machine (in an image, the container's name), the process id and when it ran, and
+OpenFOAM's build. The dictionaries this package wrote name nothing of the machine: the mesh is read from the
+case itself.
 
 ### The pipeline
 
@@ -268,16 +274,18 @@ PARTCAD_WRAPPERS=../partcad/src/partcad/wrappers pytest   # or a checkout's wrap
 
 The script imports PartCAD's sandbox helpers - `cae_support`, its record writer and, for the tests, the
 result reader `cae_result` - which `conftest.py` finds in `$PARTCAD_WRAPPERS` or in the `partcad` installed
-beside the tests; the tests of the verdicts and of the result skip, saying so, without them. CI runs the suite
-(`.github/workflows/test.yml`) against PartCAD's `devel` wrappers, with Ubuntu's OpenFOAM, gmsh and build123d
-installed, so that nothing in it is skipped there.
+beside the tests. A test that needs PartCAD's result record is marked `record`, and skips with one reason on a
+PartCAD without it; the run ends saying how many ran against it. CI runs the suite (`.github/workflows/test.yml`)
+in this package's image, against PartCAD's `devel` wrappers, so that nothing in it is skipped there, and fails if
+the PartCAD it read has the record and none ran.
 
 The readers (a diverged value read as one, keeping its place), the face areas and the area-weighted means they
 make, the case writer, the measurements in their names and units (and left out when there is nothing to say),
 every finding in the words this package always used, every threshold's finding naming its `limit` and every
 other naming none, a peak that is not a number refused, and the messages a machine without OpenFOAM gets are
 checked everywhere. So is the result, from a canned case - two cells, their velocity and kinematic pressure as
-simpleFoam writes them - kept and handed over with PartCAD's own record writer and read back with PartCAD's
+simpleFoam writes them, run through `process()` itself, so that the pressure handed over is this package's own
+kinematic `p` times the density - kept and handed over with PartCAD's own record writer and read back with PartCAD's
 reader: the case kept whole and the mesh once, each field per face in its unit, the limit with its peak and
 where it is, the default, a field that is not finite left out and said, and a run with no record refused.
 Where OpenFOAM, gmsh and build123d are all present, the example pipe is solved and its measurements compared

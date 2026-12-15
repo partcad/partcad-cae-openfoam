@@ -76,11 +76,14 @@ NOT_SETTLED = "Raise 'iterations', or refine the mesh where the flow turns."
 def process(path, request):
     try:
         return _analyse(path, request)
-    except (support.ToolMissing, support.ToolFailed) as e:
+    except (support.ToolMissing, support.ToolFailed, support.Misconfigured) as e:
         return support.failed(e)
 
 
 def _analyse(path, request):
+    # The limits, as numbers from here on or refused now rather than after the
+    # solver ran: PartCAD's one conversion of them.
+    request = support.numbers(request, optional=("max_velocity", "min_flow_rate"))
     findings = []
     density = float(request.get("density", 1.204))
     viscosity = float(request.get("viscosity", 1.82e-5))
@@ -174,7 +177,7 @@ def _analyse(path, request):
             request,
             case,
             msh,
-            result=lambda kept: _result(kept, case, velocities, pressure, peak_speed, at, request, notes),
+            result=lambda kept: _result(kept, case, velocities, pressure, peak_speed, at, request, notes, flow),
         )
 
     # The outlets' area as PartCAD measured it on the part, which PartCAD's
@@ -231,7 +234,7 @@ def _peak(speeds):
     return float(speeds[cell]), cell
 
 
-def _result(kept, case, velocities, pressure, peak_speed, at, request, notes):
+def _result(kept, case, velocities, pressure, peak_speed, at, request, notes, flow=None):
     """What this run worked out, into its record: the velocity and the pressure on the part's boundary.
 
     OpenFOAM has a value in every cell and none at a point, so each field is
@@ -243,7 +246,8 @@ def _result(kept, case, velocities, pressure, peak_speed, at, request, notes):
     as 'pressure_drop' is - which its quantity says. The pressure is what a
     picture shows unless it is asked for another, as it is what this package
     drew. With the speed 'max_velocity' judged, where it says one: its peak is
-    over every cell, inside the part as well as at its boundary.
+    over every cell, inside the part as well as at its boundary. And the 'flow'
+    'min_flow_rate' judged, where it says one: a limit of the run, a floor.
     """
     points, triangles, cells = foam.boundary_surface(case)
     result = kept.result(points, triangles)
@@ -258,15 +262,32 @@ def _result(kept, case, velocities, pressure, peak_speed, at, request, notes):
         quantity="static pressure relative to the outlets (kinematic p times density)",
     )
     limit = request.get("max_velocity")
-    if limit is not None and peak_speed is not None and math.isfinite(peak_speed) and math.isfinite(float(limit)):
+    if limit is not None and peak_speed is not None and math.isfinite(peak_speed):
         result.limit(
             "velocity",
-            threshold=float(limit),
+            threshold=limit,
             peak=peak_speed,
             unit="m/s",
             quantity="speed",
             name="speed allowed",
             at=at,
+            # Over every cell, where what is drawn is the boundary's faces, the
+            # cells behind them, which a wall holds all but still: the legend
+            # says where the peak is instead.
+            where="inside the flow",
+        )
+    minimum = request.get("min_flow_rate")
+    if minimum is not None and flow is not None and math.isfinite(flow):
+        # Of the run, not of a field: no colour shows a flow rate. A floor,
+        # held where the flow is at it or above.
+        result.limit(
+            None,
+            threshold=minimum,
+            peak=flow,
+            unit="m^3/s",
+            quantity="flow rate",
+            name="lowest flow rate allowed",
+            bound="lower",
         )
     put = [found["name"] for found in result.fields]
     if put:
