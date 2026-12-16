@@ -857,3 +857,17 @@ def test_a_flow_that_did_not_settle_is_a_finding_no_validation_overrules(tmp_pat
     assert result["measurements"]["pressure_drop"] == pytest.approx(DRIVE, rel=1e-6)
     assert not result.get("warnings")
     assert "steady after" not in result["notes"][0]
+
+
+def test_every_implementation_says_it_hands_back_its_result_as_values():
+    """'result: values': PartCAD colours what it hands back, and takes 'scale_to_allowable' out of its request alone.
+
+    An implementation that does not say so is asked as a package of before was,
+    the parameter and all - which is how PartCAD keeps drawing those as they
+    drew themselves.
+    """
+    import yaml
+
+    config = yaml.safe_load(open(os.path.join(os.path.dirname(__file__), "partcad.yaml"), encoding="utf-8"))
+    declared = {name: impl.get("result") for name, impl in config["cae"].items() if isinstance(impl, dict)}
+    assert declared and set(declared.values()) == {"values"}, declared
