@@ -189,7 +189,7 @@ def _analyse(path, request):
     findings.extend(_validity(iterations, measured.get("reynolds"), request))
     findings.extend(_verdict(measured.get("peak_speed"), flow, request, at=at))
 
-    applied = ", ".join("%.4g Pa" % value for value in pressures.values())
+    applied = ", ".join("%s Pa" % support.figures(value, 4) for value in pressures.values())
     return {
         "success": True,
         "findings": findings,
@@ -201,14 +201,14 @@ def _analyse(path, request):
         # as INFO, rather than a warning, since a run that went fine has given
         # the reader nothing to act on.
         "notes": [
-            "Flow rate %.4g m^3/s (%.4g L/min), mean outlet speed %.4g m/s, peak speed %.4g m/s, Reynolds number "
-            "%.3g, driven by %s, over %d cells%s"
+            "Flow rate %s m^3/s (%s L/min), mean outlet speed %s m/s, peak speed %s m/s, Reynolds number "
+            "%s, driven by %s, over %d cells%s"
             % (
-                flow,
-                flow * 60000.0,
-                measured.get("mean_speed", 0.0),
-                measured.get("peak_speed", 0.0),
-                measured.get("reynolds", 0.0),
+                support.figures(flow, 4),
+                support.figures(flow * 60000.0, 4),
+                support.figures(measured.get("mean_speed", 0.0), 4),
+                support.figures(measured.get("peak_speed", 0.0), 4),
+                support.figures(measured.get("reynolds", 0.0)),
                 applied,
                 len(speeds),
                 ", steady after %d iterations" % iterations if iterations is not None else "",

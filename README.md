@@ -276,8 +276,9 @@ The script imports PartCAD's sandbox helpers - `cae_support`, its record writer 
 result reader `cae_result` - which `conftest.py` finds in `$PARTCAD_WRAPPERS` or in the `partcad` installed
 beside the tests. A test that needs PartCAD's result record is marked `record`, and skips with one reason on a
 PartCAD without it; the run ends saying how many ran against it. CI runs the suite (`.github/workflows/test.yml`)
-in this package's image, against PartCAD's `devel` wrappers, so that nothing in it is skipped there, and fails if
-the PartCAD it read has the record and none ran.
+in this package's image, against PartCAD's `devel` wrappers, so that nothing in it is skipped there -- with
+`PC_REQUIRE_SOLVER=1`, which fails an end-to-end test that would skip for want of OpenFOAM, gmsh or build123d --
+and fails if the PartCAD it read has the record and none ran.
 
 The readers (a diverged value read as one, keeping its place), the face areas and the area-weighted means they
 make, the case writer, the measurements in their names and units (and left out when there is nothing to say),

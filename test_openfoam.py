@@ -29,7 +29,7 @@ import os
 
 import pytest
 
-from conftest import NO_RECORD  # noqa: E402
+from conftest import NO_RECORD, import_needed, needs  # noqa: E402
 
 # The script imports PartCAD's half of a run as it loads: without one it cannot
 # be, and every test here is skipped, with the reason the ones that need the
@@ -627,6 +627,18 @@ def test_a_run_hands_over_simplefoam_s_kinematic_p_times_the_density_in_pa(case,
 
 
 @pytest.mark.record
+def test_the_summary_writes_its_numbers_as_the_legend_does(case, monkeypatch, tmp_path):
+    """'cae_support.figures', as PartCAD's legend writes them: 12350 m/s, not '1.235e+04 m/s' (review K10)."""
+    _solved(case, velocity="(12345.6 0 0) (0 2 0)")
+    result = _process_over(case, monkeypatch, tmp_path, density=1000.0)
+    assert result["success"], result.get("exception")
+    assert result["notes"] == [
+        "Flow rate 0.0025 m^3/s (150 L/min), mean outlet speed 25 m/s, peak speed 12350 m/s, Reynolds number 2820, "
+        "driven by 50 Pa, over 2 cells, steady after 7 iterations"
+    ]
+
+
+@pytest.mark.record
 @pytest.mark.parametrize(
     "limits, named",
     [
@@ -750,8 +762,8 @@ def _openfoam_here():
 
 def _pipe(**parameters):
     """The example's pipe: 5 mN through a 10x100 mm bore of a light oil, prepared as PartCAD hands it over."""
-    build123d = pytest.importorskip("build123d")
-    pytest.importorskip("gmsh")
+    build123d = import_needed("build123d")
+    import_needed("gmsh")
 
     def disc(z):
         plane = build123d.Plane(origin=(0, 0, z), z_dir=(0, 0, 1))
@@ -780,7 +792,7 @@ DRIVE = 0.005 / BORE
 
 
 @pytest.mark.record
-@pytest.mark.skipif(not _openfoam_here(), reason="needs OpenFOAM")
+@needs(_openfoam_here(), "needs OpenFOAM")
 def test_the_example_pipe_reads_hagen_poiseuille(tmp_path):
     """5 mN through a 10x100 mm bore of a light oil: 1.5625 mL/s, laminar."""
     record = tmp_path / "record"
@@ -808,7 +820,7 @@ def test_the_example_pipe_reads_hagen_poiseuille(tmp_path):
 
     # The summary says the same numbers, as a note: a run that went fine is not a warning.
     assert not result.get("warnings")
-    assert "Flow rate %.4g m^3/s" % measured["flow_rate"] in result["notes"][0]
+    assert "Flow rate %s m^3/s" % support.figures(measured["flow_rate"], 4) in result["notes"][0]
     assert len(result["notes"]) == 1
 
     # What it keeps: the case, whole - its mesh, the steady state it reached
@@ -844,7 +856,7 @@ def test_the_example_pipe_reads_hagen_poiseuille(tmp_path):
 
 
 @pytest.mark.record
-@pytest.mark.skipif(not _openfoam_here(), reason="needs OpenFOAM")
+@needs(_openfoam_here(), "needs OpenFOAM")
 def test_a_flow_that_did_not_settle_is_a_finding_no_validation_overrules(tmp_path):
     """Three iterations are not a steady state: said so with no 'limit', and the numbers reported all the same."""
     request = _pipe(mesh_size=0.03, iterations=3, record=str(tmp_path / "record"))
