@@ -46,7 +46,13 @@ parts:
 
 * **Inlets** are the ports under `load:`. The force over the area the port's sketch covers is the
   pressure the inlet is held at, above the outlets: 5 mN over a 10 mm bore is 63.66 Pa.
+  Under `flow:` instead (`pipe-inlet: 1.5 ml/s`), or `speed:` (`0.02 m/s`), an inlet is let so much in and
+  the pressure that takes is what `pressure_drop` answers. The flow comes in with the profile it has just inside, as out
+  of a long pipe: what a sharp entry costs is not in it. That profile is taken from cells, and is a little too sharp at the
+  inlet itself: in the pipe above `peak_speed` is 5 % over the exact one, where the pressure is within 2 %.
 * **Outlets** are the ports under `outlet:`, held at the reference pressure.
+* **`domain: inside`** is the same question of what a part or an assembly encloses: a manifold of a body and its fittings.
+  PartCAD hands over the solid of its cavity, closed at the ports' sketches, so nothing below is different.
 * **Every other surface is a wall**, no-slip. `fix:` may name walls too; it changes nothing.
 
 A port is a coordinate frame; its sketch is the surface. PartCAD imprints each sketch on the part before

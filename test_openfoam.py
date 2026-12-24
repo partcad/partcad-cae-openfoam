@@ -165,6 +165,14 @@ def test_the_case_holds_the_inlets_at_their_pressure(tmp_path):
     assert "nu 0.0001111111111;" in open(os.path.join(case, "constant", "transportProperties")).read()
 
 
+def test_an_inlet_that_is_fed_lets_so_much_in(tmp_path):
+    case = str(tmp_path)
+    cfd_openfoam._write_case(case, {}, {}, ["outlet0"], ["walls"], 900.0, 0.1, {"fed0": 1.5e-6})
+    assert "fed0 { type fixedFluxPressure;" in open(os.path.join(case, "0", "p")).read()
+    velocity = open(os.path.join(case, "0", "U")).read()
+    assert "fed0 { type flowRateInletVelocity; volumetricFlowRate constant 1.5e-06; extrapolateProfile yes;" in velocity
+
+
 def test_an_analysis_with_no_outlet_says_what_is_missing():
     request = {"boundary": [{"load": 1.0, "faces": [{"index": 0}], "area": 1.0}]}
     result = cfd_openfoam.process("/nonexistent.glb", request)
@@ -302,7 +310,7 @@ def _openfoam_here():
         return False
 
 
-def _pipe(**parameters):
+def _pipe(inlet=None, **parameters):
     """The example's pipe: 5 mN through a 10x100 mm bore of a light oil, prepared as PartCAD hands it over."""
     build123d = pytest.importorskip("build123d")
     pytest.importorskip("gmsh")
@@ -315,7 +323,12 @@ def _pipe(**parameters):
         "analysis": "cfd",
         "wrapped": build123d.Cylinder(5, 100).wrapped,
         "boundary": [
-            {"port": "inlet", "location": [[0, 0, -50], [0, 0, 1], 0], "sketch": disc(-50), "load": 0.005},
+            {
+                "port": "inlet",
+                "location": [[0, 0, -50], [0, 0, 1], 0],
+                "sketch": disc(-50),
+                **(inlet or {"load": 0.005}),
+            },
             {"port": "outlet", "location": [[0, 0, 50], [0, 0, 1], 0], "sketch": disc(50), "outlet": True},
         ],
         "density": 900,
@@ -359,6 +372,38 @@ def test_the_example_pipe_reads_hagen_poiseuille(tmp_path):
     # The summary says the same numbers, as a note: a run that went fine is not a warning.
     assert not result.get("warnings")
     assert "Flow rate %.4g m^3/s" % measured["flow_rate"] in result["notes"][0]
+
+
+@pytest.mark.skipif(not _openfoam_here(), reason="needs OpenFOAM")
+@pytest.mark.parametrize("stated", ["flow", "speed"])
+def test_a_pipe_that_is_let_so_much_takes_the_pressure_that_would_drive_it(tmp_path, stated):
+    """The same pipe the other way round: 1.5625 mL/s, or 19.9 mm/s over its bore, takes the 63.66 Pa back."""
+    rate = 0.005 / (8 * math.pi * 0.1 * 0.1) * BORE
+    request = _pipe({"load": 0.0, stated: rate if stated == "flow" else rate / BORE})
+    result = cfd_openfoam.process(str(tmp_path / "pipe.cfd.glb"), request)
+    assert result["success"], result.get("exception")
+    measured = result["measurements"]
+    # Of the mesh's own bore, which is cut into flat sides, so that a speed over it lets a little less in.
+    assert measured["flow_rate"] == pytest.approx(rate, rel=1e-3) and result["findings"] == []
+    assert measured["pressure_drop"] == pytest.approx(DRIVE, rel=0.02)
+    # The profile at the inlet is that of the cells just inside, scaled to the rate: a little too sharp there.
+    assert measured["peak_speed"] == pytest.approx(2 * rate / BORE, rel=0.06)
+    assert "m^3/s let in" in result["notes"][0]
+
+
+@pytest.mark.skipif(not _openfoam_here(), reason="needs OpenFOAM")
+def test_two_pipes_put_together_are_solved_as_the_bore_they_hold(tmp_path):
+    """`domain: inside`: two halves of the pipe's wall, whose bore is nobody's part, answer as the bore does."""
+    if not hasattr(support, "INSIDE"):
+        pytest.skip("needs a partcad that hands over what an assembly encloses")
+    build123d = pytest.importorskip("build123d")
+    half = build123d.extrude(build123d.Circle(7) - build123d.Circle(5), 50)
+    whole = build123d.Compound([build123d.Pos(0, 0, -50) * half, half])
+    result = cfd_openfoam.process(str(tmp_path / "pipe.cfd.glb"), _pipe(domain="inside", wrapped=whole.wrapped))
+    assert result["success"], result.get("exception")
+    measured = result["measurements"]
+    assert measured["flow_rate"] == pytest.approx(0.005 / (8 * math.pi * 0.1 * 0.1) * BORE, rel=0.02)
+    assert measured["pressure_drop"] == pytest.approx(DRIVE, rel=1e-6) and result["findings"] == []
 
 
 @pytest.mark.skipif(not _openfoam_here(), reason="needs OpenFOAM")
