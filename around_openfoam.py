@@ -621,7 +621,7 @@ class Case:
         members = request.get("bodies") or []
         self.members = members
         own = {
-            name: flow_shape.triangles_of(shape) * 1e-3
+            name: mesh.without_cavities(flow_shape.triangles_of(shape) * 1e-3)
             for name, shape in mesh.members_of(request["wrapped"], members).items()
         }
         beside = {}

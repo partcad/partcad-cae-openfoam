@@ -176,7 +176,8 @@ stream with a `pitch` over a ground would go into it, and is refused here.
    dimension at the object, and twice that in its wake. So `mesh_size` is a bound and `cell_size` what it came to: 0.035
    gives the cells of 0.025. Three thinner layers lie on the object's surface, and its edges are kept sharp.
 3. A member that is thin, and a gap between the object and the ground, are given finer cells of their own: `cells_across`
-   of them across it, over `thin_levels` more halvings at most.
+   of them across it, over `thin_levels` more halvings at most. What is thin is what the stream meets: a tube with both
+   ends closed is as thick as it is wide, and the hollow in it is no part of the mesh.
 4. `simpleFoam` solves the averaged equations, with k-omega SST and wall functions; laminar where the Reynolds number
    over the reference length is under 2000. The first fifth of the iterations is first order, since a solve begun at
    full accuracy can grow without end.

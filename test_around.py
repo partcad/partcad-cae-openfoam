@@ -172,6 +172,20 @@ def test_what_is_thin_and_what_is_narrow_is_measured():
     assert found[0] == pytest.approx(0.005) and found[1] == ("object", "surroundings")
 
 
+def test_a_hollow_no_stream_comes_into_is_no_thinner_than_it_is_wide():
+    outside, inside = triangles((0, 0, 0), (120, 120, 2000)), triangles((4, 4, 10), (116, 116, 1990))
+    closed = np.concatenate([outside, inside[:, ::-1]])
+    found = mesh.without_cavities(closed)
+    assert len(found) == len(outside) and found == pytest.approx(outside)
+    assert mesh.Survey({"object": found}, {}, None).thick["object"] == pytest.approx(0.120)
+    # Two solids beside each other are both there, and one inside the other as a solid is too.
+    beside = np.concatenate([outside, triangles((500, 0, 0), (600, 100, 100)), inside])
+    assert len(mesh.without_cavities(beside)) == len(beside)
+    # An open tube is one surface, and the stream goes through it.
+    open_ = np.concatenate([outside[abs(outside[:, :, 2].mean(axis=1) - 1.0) < 0.9]])
+    assert len(mesh.without_cavities(open_)) == len(open_)
+
+
 def test_thin_members_have_cells_of_their_own_and_too_few_are_told():
     names = {"body0": "seat", "body1": "leg"}
     parts = {"body0": triangles((0, 0, 100), (400, 400, 120)), "body1": triangles((0, 0, 0), (40, 40, 100))}

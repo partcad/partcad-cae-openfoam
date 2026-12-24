@@ -77,6 +77,35 @@ def members_of(shape, names):
     return {"body%d" % index: member for index, member in enumerate(found)}
 
 
+def without_cavities(triangles):
+    """A surface less every piece of it that closes round a hollow inside: no stream comes there.
+
+    A square tube with a plate on either end is as thick as it is wide to what blows on
+    it, and not as thick as its wall. A piece is what hangs together by its corners, and
+    one that looks inwards is the wall of a hollow; a tube that is open is one piece, and
+    all of it stays.
+    """
+    import numpy as np
+
+    _places, corners = np.unique(np.round(triangles.reshape(-1, 3), 8), axis=0, return_inverse=True)
+    corners = corners.reshape(-1, 3)
+    piece = np.arange(len(_places))
+    while True:
+        lowest = piece[corners].min(axis=1)
+        after = piece.copy()
+        for each in corners.T:
+            np.minimum.at(after, each, lowest)
+        after = after[after]
+        if (after == piece).all():
+            break
+        piece = after
+    of = piece[corners[:, 0]]
+    volumes = np.einsum("ij,ij->i", triangles[:, 0], np.cross(triangles[:, 1], triangles[:, 2]))
+    inwards = np.bincount(of, weights=volumes, minlength=len(_places)) < 0
+    kept = triangles[~inwards[of]]
+    return kept if len(kept) else triangles
+
+
 def write_stl(path, name, triangles):
     """Triangles as an ASCII STL of one solid, which is what names a patch for snappyHexMesh."""
     import numpy as np
