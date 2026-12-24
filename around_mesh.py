@@ -45,6 +45,13 @@ THINNER = 1.3
 # The outermost of them, in the size of the cell it lies on.
 OUTERMOST = 0.5
 
+# How many cells there are across what a rotor sweeps, and how many of them deep the
+# force it pushes with is.
+DISK_CELLS = 24
+DISK_LAYERS = 3
+# How far behind a rotor its jet is meshed as finely as what it falls on, in its radius.
+JET = 3.0
+
 # Where a surface's thickness and its gaps are measured: at this many places of each member.
 SAMPLES = 400
 # A thickness is what this much of a member's surface is thinner than, and a gap what
@@ -235,6 +242,8 @@ class Box:
         # Members with cells of their own, and the gap over the floor: (its height, the level of it).
         self.levels = {}
         self.under = None
+        # The rotors, and the level of the cells each is in.
+        self.disks, self.swept = [], []
 
     def halved_to(self, cell):
         """How often the world's cells are halved to be no bigger than `cell`."""
@@ -256,6 +265,11 @@ class Box:
             level = min(self.halved_to(height / across), self.level + finer)
             if level >= self.level:
                 self.under = (height, level)
+
+    def sweep(self, disks):
+        """Give each rotor cells small enough to push evenly over what it sweeps."""
+        self.disks = list(disks)
+        self.swept = [max(self.level, self.halved_to(2.0 * disk.radius / DISK_CELLS)) for disk in disks]
 
     def unresolved(self, survey, across, names):
         """What still has fewer than `across` cells across it: [(what it is, how many it has)]."""
@@ -351,6 +365,18 @@ boundary
             )
         )
         regions.append("under { mode inside; levels ((1e15 %d)); }" % finer)
+    for index, (disk, finer) in enumerate(zip(box.disks, box.swept)):
+        # Round the force itself, and the jet behind it once coarser.
+        deep = 0.5 * DISK_LAYERS * box.cell(finer)
+        for name, ahead, behind, wide, fine in (
+            ("rotor%d" % index, deep, deep, disk.radius * 1.05, finer),
+            ("jet%d" % index, 0.5 * disk.radius, JET * disk.radius, disk.radius * 1.2, max(finer - 1, box.level - 1)),
+        ):
+            shapes.append(
+                "%s { type searchableCylinder; point1 %s; point2 %s; radius %.9g; }"
+                % (name, vector(disk.center - ahead * disk.axis), vector(disk.center + behind * disk.axis), wide)
+            )
+            regions.append("%s { mode inside; levels ((1e15 %d)); }" % (name, fine))
     foam.write(
         case,
         "system/snappyHexMeshDict",

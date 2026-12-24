@@ -161,10 +161,10 @@ It answers with `force` and `moment`, in the scene's frame, and for an assembly 
 `peak_pressure` and `min_pressure`; and with the pressure on the surface, which PartCAD colours. PartCAD works out the
 rest: the coefficients, whether the object tips or slides, and at what speed.
 
-It reads a sweep of the stream (`sweep`), a ground that moves with it (`ground.moving`) and whatever else stands in the
-scene (`surroundings`), which is a wall of the flow and is not measured. It does not read a disk pushing the fluid nor a
-free surface, and PartCAD refuses it a scenario that has either. A stream with a `pitch` over a ground would go into it,
-and is refused here.
+It reads a sweep of the stream (`sweep`), a ground that moves with it (`ground.moving`), a wind that is slower near the
+ground (`profile`), rotors that push the fluid (`disk`) and whatever else stands in the scene (`surroundings`), which is a
+wall of the flow and is not measured. It does not read a free surface, and PartCAD refuses it a scenario that has one. A
+stream with a `pitch` over a ground would go into it, and is refused here.
 
 ### How it is solved
 
@@ -233,6 +233,30 @@ On an object: a cube of a metre standing on that ground of 50 mm, in 28.4 m/s 10
 the even wind it is pushed with 636 N, and in the slower one with 130 N, 0.20 of it, where the mean of the wind's pressure
 over the cube's height is 0.19 of the even one's. Neither answer is one to use: both runs say that their cells are too thick
 at the wall, and the even one that its force had not settled. It is the share that was looked at.
+
+### A rotor in the stream
+
+`disk: {rotor: 3 N}` is a rotor without its blades: a force on the fluid, along the axis of the port it is on, spread
+evenly over the circle that port's sketch draws and over three cells of depth. What the fluid makes of it is solved for,
+and the answer has, beside the force on the object, `induced_speed` - how much faster than the stream the fluid goes
+through the circle - `ideal_power`, the thrust times the speed it goes through with, and `disk_loading`.
+
+`stream: {speed: 0}` is a hover. The box is then open on every side, and the rotors draw in what they push.
+
+**The thrust is not in the force that comes back.** That is what the fluid does to the object's surface: under a rotor, a
+downwash on the arm that holds it, which the thrust has to lift besides the weight. There are no blades in it, no swirl
+behind them, and no gusts of a blade going by.
+
+One rotor of 254 mm pushing 3 N down, over a post 40 mm across, on Debian's v1912 with `mesh_study: false`:
+
+| | By its momentum | Solved |
+| --- | --- | --- |
+| a hover, 12.7 mm cells on the post | 4.92 m/s through it | 4.86 m/s, and 0.121 N down on the post |
+| the same, 6.35 mm cells | 4.92 m/s | 5.23 m/s, and 0.111 N |
+| 9.83 m/s across it | 2.39 m/s more than the stream | 2.71 m/s |
+
+The left column is `sqrt(T / (2 rho A))`, and Glauert's for a rotor going forward, which is a supposition of his and no
+law. In both the rotor is by itself, and the post is not in it.
 
 ### What says an answer cannot be trusted
 

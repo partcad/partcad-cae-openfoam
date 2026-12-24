@@ -57,8 +57,8 @@ cae:
     # What a scenario may state of a flow around an object, besides the stream: a
     # sweep of it, a ground that moves with it, a wind that is slower near the ground
     # ('profile'), and whatever else is in the scene.
-    # A disk pushing the fluid is not in it yet, nor a free surface.
-    reads: [domain.around, sweep, ground.moving, profile, surroundings]
+    # A free surface is not in it.
+    reads: [domain.around, sweep, ground.moving, disk, profile, surroundings]
     # Where the analysis runs best, and the reason this package can promise to
     # work on a machine that has nothing installed: Debian's OpenFOAM and gmsh,
     # for amd64 and arm64 alike. The tag is a hash of what the image is built

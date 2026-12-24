@@ -33,6 +33,10 @@ iterations, and its mean over them is what is answered.
 law, with the turbulence that goes with it, over a floor as rough as the law's: see
 `Wind`.
 
+**A rotor** (`disk:`) is a force on the fluid, spread evenly over the cells in the
+circle its port draws, along its axis: see `Disk`. Where the stream stands still -
+a hover - the box is open all round, and the rotors draw in what they push.
+
 **What says it cannot be trusted** is a finding with no `limit`, which fails a
 scenario whatever its `validation:` says: a force that had not settled, a mesh with
 too few cells across what is thin or narrow, cells at the wall further out than a
@@ -85,6 +89,9 @@ RATIO_OF_HEATS, ATMOSPHERE = 1.4, 101325.0
 # measured in, and not past a fifth of the way through the boundary layer.
 Y_PLUS = (30.0, 300.0)
 IN_LAYER = 0.2
+
+# How much of each new speed is taken where the stream stands still.
+HOVER_RELAXED = 0.5
 
 C_MU = 0.09
 # The constants of the law of the wall, as OpenFOAM's wall functions have them.
@@ -144,6 +151,29 @@ class Wind:
     def grains(self):
         """The floor's own condition for the eddies' viscosity."""
         return "type nutkRoughWallFunction; Ks uniform %.9g; Cs uniform 0.5; value uniform 0;" % (2.0 * E * self.rough)
+
+
+class Disk:
+    """A rotor in the stream, without its blades: a circle that pushes the fluid through itself, in the box's axes.
+
+    The thrust is on the fluid, and what it makes of the stream is solved for. The
+    thrust on the object is none of what is measured: the force that comes back is
+    what the fluid does to the object's surface, a downwash on what is under a rotor
+    among it.
+    """
+
+    def __init__(self, record, turn, density):
+        import numpy as np
+
+        self.name = record.get("instance") or record.get("interface_label") or record.get("port") or "?"
+        self.thrust, area = float(record["disk"]), float(record.get("area") or 0.0) * 1e-6
+        if area <= 0.0:
+            raise support.ToolFailed("What the rotor on '%s' sweeps could not be read off its port" % self.name)
+        self.radius = math.sqrt(area / math.pi)
+        self.center = turn @ (np.asarray(record["centroid"], dtype=float) * 1e-3)
+        self.axis = turn @ np.asarray(record["normal"], dtype=float)
+        # How fast the fluid goes through it in a hover, by its momentum: what there is to be fast where nothing else is.
+        self.induced = math.sqrt(self.thrust / (2.0 * density * area))
 
 
 def axes_of(direction, up):
@@ -242,7 +272,35 @@ def _solve(case, iterations):
 GREW = "The flow grew without end instead of settling: refine the mesh ('mesh_size'), or make the object simpler"
 
 
-def _write_solver(case, request, speed, nu, walls, floor, turbulent, wind=None, top=None):
+def _write_disks(case, disks, box, density):
+    """The rotors as a force on the cells each is in, once there are cells: which of them those are."""
+    chosen, pushed = [], []
+    for index, disk in enumerate(disks):
+        # As thick as `DISK_LAYERS` of its cells: a force on one layer of them is a jump the pressure rings behind.
+        half = 0.5 * mesh.DISK_LAYERS * box.cell(box.swept[index]) * disk.axis
+        chosen.append(
+            "{ name disk%d; type cellSet; action new; source cylinderToCell; p1 %s; p2 %s; radius %.9g; }"
+            % (index, mesh.vector(disk.center - half), mesh.vector(disk.center + half), disk.radius)
+        )
+        pushed.append(
+            "disk%d { type vectorSemiImplicitSource; active yes; selectionMode cellSet; cellSet disk%d; "
+            "volumeMode absolute; injectionRateSuSp { U (%s 0); } }"
+            % (index, index, mesh.vector(disk.thrust / density * disk.axis))
+        )
+    foam.write(case, "system/topoSetDict", "dictionary", "actions ( %s );\n" % " ".join(chosen))
+    foam.run(case, "topoSet")
+    cells = []
+    for index, disk in enumerate(disks):
+        cells.append(foam.read_labels(os.path.join(case, "constant", "polyMesh", "sets", "disk%d" % index)))
+        if not len(cells[-1]):
+            raise support.ToolFailed(
+                "The rotor on '%s' is in no fluid: what its port draws is inside the object" % disk.name
+            )
+    foam.write(case, "constant/fvOptions", "dictionary", "\n".join(pushed) + "\n")
+    return cells
+
+
+def _write_solver(case, request, speed, nu, walls, floor, turbulent, wind=None, top=None, fast=None):
     """The dictionaries and the fields of the averaged equations: a stream in, a pressure out, and walls between.
 
     No function object is asked for the forces: Debian's OpenFOAM, which this
@@ -250,7 +308,8 @@ def _write_solver(case, request, speed, nu, walls, floor, turbulent, wind=None, 
     the last iterations are written instead, and `Walls` adds the forces up.
 
     `wind` is one that is slower near the ground ('Wind'), and `top` how far over it
-    the box goes.
+    the box goes. `fast` is how fast the fluid goes where the stream stands still and
+    the rotors alone move it: the box is then open to all sides.
     """
     residual = float(request.get("residual", 1e-6))
     foam.write(case, "system/controlDict", "dictionary", _control(1, 1))
@@ -271,8 +330,10 @@ SIMPLE
     consistent yes;
     residualControl { p %g; U %g; "(k|omega)" %g; }
 }
-relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } }
-""" % (residual, residual, residual),
+relaxationFactors { equations { U %g; k 0.6; omega 0.6; } }
+"""
+        # Fluid that only a rotor moves has nothing of its own to carry it over a jump.
+        % (residual, residual, residual, 0.8 if fast is None else HOVER_RELAXED),
     )
     foam.write(case, "constant/transportProperties", "dictionary", "transportModel Newtonian;\nnu %.10g;\n" % nu)
     foam.write(
@@ -293,7 +354,7 @@ relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } }
             "A stream with no turbulence at all in it has none to model: state a 'turbulence_intensity' over 0, which "
             "for a stream as still as a good wind tunnel's is 0.001"
         )
-    k = 1.5 * (intensity * speed) ** 2
+    k = 1.5 * (intensity * (fast or speed)) ** 2
     # What the stream carries in: ten times the fluid's own viscosity, as a tunnel's does.
     omega = k / (10.0 * nu)
     incoming = {"U": "type fixedValue; value uniform %s;" % stream}
@@ -329,16 +390,29 @@ relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } }
         "nut": standing or (wind.grains if wind is not None else "type nutkWallFunction; value uniform 0;"),
     }
     slip = ("sides", "type slip;")
+
+    def ends(inlet, outlet, open_):
+        """What the box's sides say of a field: a stream goes from one end to the other, and what stands still goes as it is drawn."""
+        if fast is None:
+            return [("inlet", inlet), ("outlet", outlet), slip]
+        return [('"(%s)"' % ("inlet|outlet|sides" if floor else "inlet|outlet|sides|floor"), open_)]
+
+    def grounded(name):
+        """What the floor says of a field; nothing where it is one more open side."""
+        return [("floor", under[name])] if fast is None or floor else []
+
     field(
         "U",
         "volVectorField",
         "0 1 -1 0 0 0 0",
         stream,
         [
-            ("inlet", incoming["U"]),
-            ("outlet", "type inletOutlet; inletValue uniform (0 0 0); value uniform %s;" % stream),
-            slip,
-            ("floor", under["U"]),
+            *ends(
+                incoming["U"],
+                "type inletOutlet; inletValue uniform (0 0 0); value uniform %s;" % stream,
+                "type pressureInletOutletVelocity; value uniform (0 0 0);",
+            ),
+            *grounded("U"),
             (names, "type noSlip;"),
         ],
     )
@@ -348,10 +422,12 @@ relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } }
         "0 2 -2 0 0 0 0",
         "0",
         [
-            ("inlet", "type zeroGradient;"),
-            ("outlet", "type fixedValue; value uniform 0;"),
-            slip,
-            ("floor", under["p"]),
+            *ends(
+                "type zeroGradient;",
+                "type fixedValue; value uniform 0;",
+                "type totalPressure; p0 uniform 0; value uniform 0;",
+            ),
+            *grounded("p"),
             (names, "type zeroGradient;"),
         ],
     )
@@ -367,10 +443,11 @@ relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } }
             dimensions,
             "%.9g" % value,
             [
-                ("inlet", incoming[name]),
-                ("outlet", "type inletOutlet; inletValue uniform %.9g; value uniform %.9g;" % (value, value)),
-                slip,
-                ("floor", under[name]),
+                *ends(
+                    incoming[name],
+                    *["type inletOutlet; inletValue uniform %.9g; value uniform %.9g;" % (value, value)] * 2
+                ),
+                *grounded(name),
                 (names, wall),
             ],
         )
@@ -380,9 +457,8 @@ relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } }
         "0 2 -1 0 0 0 0",
         "0",
         [
-            ('"(inlet|outlet)"', "type calculated; value uniform 0;"),
-            slip,
-            ("floor", under["nut"]),
+            *ends(*["type calculated; value uniform 0;"] * 3),
+            *grounded("nut"),
             (names, "type nutkWallFunction; value uniform 0;"),
         ],
     )
@@ -551,23 +627,29 @@ class Case:
         beside = {}
         if request.get("surroundings") is not None:
             beside["surroundings"] = flow_shape.triangles_of(request["surroundings"]) * 1e-3
+        self.disks = [Disk(each, turn, self.density) for each in request.get("boundary") or [] if each.get("disk")]
+        rims = [np.stack([disk.center - disk.radius, disk.center + disk.radius])[None] for disk in self.disks]
         # Their sizes are along the scene's axes, and so the same from whichever side the stream comes.
         self.size = mesh.extent_of(np.concatenate(list(own.values())))
         self.whole = mesh.extent_of(np.concatenate([*own.values(), *beside.values()]))
+        if rims:
+            self.whole = max(self.whole, mesh.extent_of(np.concatenate(rims, axis=1)))
         self.bodies = {name: each @ turn.T for name, each in own.items()}
         self.others = {name: each @ turn.T for name, each in beside.items()}
         self.names = {name: member for name, member in zip(self.bodies, members)}
         self.names["surroundings"] = "what stands beside it"
         corners = np.concatenate([each.reshape(-1, 3) for each in self.bodies.values()])
         self.low, self.high = corners.min(axis=0), corners.max(axis=0)
-        every = np.concatenate([each.reshape(-1, 3) for each in [*self.bodies.values(), *self.others.values()]])
+        every = np.concatenate([each.reshape(-1, 3) for each in [*self.bodies.values(), *self.others.values(), *rims]])
         self.everything = every.min(axis=0), every.max(axis=0)
         self.floor = float(world["ground"]["height"]) * 1e-3 if self.ground else None
         if self.floor is not None and self.low[2] < self.floor - 1e-4:
             raise support.ToolFailed("The object is %.3g m under the ground it stands on" % (self.floor - self.low[2]))
         self.length = float(request["reference"]["length"])
         self.point = turn @ (np.asarray(request["reference"]["point"], dtype=float) * 1e-3)
-        self.turbulent = self.speed * self.length / self.nu >= LAMINAR_BELOW
+        # What moves it fastest: the stream, or what a rotor leaves behind it, which is twice what goes through it.
+        self.fast = max([self.speed, *(2.0 * each.induced for each in self.disks)])
+        self.turbulent = self.fast * self.length / self.nu >= LAMINAR_BELOW
         profile = medium.get("profile")
         if profile and not self.turbulent:
             raise support.ToolFailed(
@@ -576,6 +658,7 @@ class Case:
             )
         self.wind = Wind(profile, self.speed, self.floor) if profile else None
         self.pressing = 0.5 * self.density * self.speed**2 * float(request["silhouette"]["area"]) * 1e-6
+        self.pressing = max([self.pressing, sum(each.thrust for each in self.disks)])
         self.shadow = mesh.shadow_of(np.concatenate([*self.bodies.values(), *self.others.values()]))
         self.survey = mesh.Survey(self.bodies, self.others, self.floor)
 
@@ -584,7 +667,7 @@ class Case:
         """How fast the stream is beside the speed of sound in it, for a gas; None for a liquid."""
         if self.density >= GAS_BELOW:
             return None
-        return self.speed / math.sqrt(RATIO_OF_HEATS * ATMOSPHERE / self.density)
+        return self.fast / math.sqrt(RATIO_OF_HEATS * ATMOSPHERE / self.density)
 
     def box(self, mesh_size):
         """The box it is solved in, with its cells: refused where what stands in it is most of a duct."""
@@ -596,6 +679,7 @@ class Case:
             )
         across, finer = float(self.request.get("cells_across", 3)), int(self.request.get("thin_levels", 2))
         box.resolve(self.survey, across, finer)
+        box.sweep(self.disks)
         return box
 
 
@@ -622,6 +706,7 @@ class Answer:
             asked.turbulent,
             asked.wind,
             None if asked.wind is None else box.high[2] - asked.floor,
+            None if asked.speed > 0 else asked.fast,
         )
         foam.run(case, "blockMesh")
         foam.run(case, "surfaceFeatureExtract")
@@ -631,6 +716,8 @@ class Answer:
             extra = os.path.join(case, "0", left)
             if os.path.exists(extra):
                 os.remove(extra)
+
+        swept = _write_disks(case, asked.disks, box, asked.density) if asked.disks else []
 
         patches = foam.read_boundary(case)
         self.met = [name for name in asked.bodies if patches.get(name, (None, 0, 0))[2]]
@@ -669,6 +756,9 @@ class Answer:
             raise support.ToolFailed(GREW)
         self.moment = self.turned.sum(axis=1).mean(axis=0)
         self.wall = walls.y_plus(case, time, asked.nu) if asked.turbulent else None
+        # How fast the fluid goes through each rotor the way it pushes, as the last iteration has it.
+        speeds = foam.read_field(case, self.time, "U", walls.cells) if swept else None
+        self.through = [float((speeds[cells] @ disk.axis).mean()) for disk, cells in zip(asked.disks, swept)]
 
     def untrusted(self, asked):
         """What says that these numbers are not to be relied on, as findings."""
@@ -735,9 +825,9 @@ class Answer:
         import numpy as np
 
         # A boundary layer's own thickness over a flat plate, and the friction under it (Prandtl's one-fifth laws).
-        reynolds = asked.speed * asked.length / asked.nu
+        reynolds = asked.fast * asked.length / asked.nu
         layer = 0.37 * asked.length * reynolds**-0.2
-        friction = asked.speed * np.sqrt(0.5 * 0.0592 * reynolds**-0.2)
+        friction = asked.fast * np.sqrt(0.5 * 0.0592 * reynolds**-0.2)
         return max(Y_PLUS[1], IN_LAYER * layer * friction / asked.nu)
 
     def beyond(self, asked):
@@ -788,6 +878,13 @@ def analyse(request, case, hand_over):
                 "force": scene(found.pushed[:, index].mean(axis=0)),
                 "moment": scene(found.turned[:, index].mean(axis=0)),
             }
+    if asked.disks:
+        along = [asked.speed * float(disk.axis[0]) for disk in asked.disks]
+        measured["induced_speed"] = max(each - own for each, own in zip(found.through, along))
+        measured["ideal_power"] = sum(disk.thrust * each for disk, each in zip(asked.disks, found.through))
+        measured["disk_loading"] = sum(each.thrust for each in asked.disks) / sum(
+            math.pi * each.radius**2 for each in asked.disks
+        )
     quality = {
         "cells": walls.cells,
         "cell_size": found.box.cell(found.box.level) * 1e3,
@@ -821,9 +918,26 @@ def analyse(request, case, hand_over):
             )
         )
     notes = [
-        "%.4g N along the stream at %.4g m/s, %s, over %d cells and %s iterations"
-        % (found.force[0], asked.speed, "k-omega SST" if asked.turbulent else "laminar", walls.cells, found.time)
+        (
+            "%.4g N along the stream at %.4g m/s, %s, over %d cells and %s iterations"
+            if asked.speed > 0
+            else "%.4g N, where the stream stands still and the rotors leave the fluid at %.4g m/s, %s, over %d cells and %s "
+            "iterations"
+        )
+        % (
+            found.force[0] if asked.speed > 0 else float(np.linalg.norm(found.force)),
+            asked.fast if asked.speed == 0 else asked.speed,
+            "k-omega SST" if asked.turbulent else "laminar",
+            walls.cells,
+            found.time,
+        )
     ]
+    if asked.disks:
+        notes.append(
+            "%d rotor%s, %.4g N on the fluid in all, spread evenly over what each sweeps and with no swirl. The thrust is "
+            "not in the force on the object, which is what the fluid does to its surface"
+            % (len(asked.disks), "" if len(asked.disks) == 1 else "s", sum(each.thrust for each in asked.disks))
+        )
     if asked.wind is not None:
         notes.append(
             "The wind is slower near the ground: %.4g m/s is %.3g m over it, and it goes at %.4g m/s at the top of the "

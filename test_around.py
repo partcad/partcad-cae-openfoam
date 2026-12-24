@@ -537,3 +537,56 @@ def test_what_stands_low_in_a_wind_is_pushed_less(solve):
     found = slower["measurements"]["force"][0] / level["measurements"]["force"][0]
     assert 0.6 * part < found < 1.7 * part, (found, part)
     assert "it goes at 16.3 m/s at the top of the object" in " ".join(slower["notes"])
+
+
+# A 254 mm rotor pushing down with 3 N, over a post 40 mm across that stands in its middle.
+SWEPT, THRUST = math.pi * 127.0**2, 3.0
+HOVER = math.sqrt(THRUST / (2.0 * AIR["density"] * SWEPT * 1e-6))
+
+
+def rotor(center=(0.0, 0.0, 0.0), normal=(0.0, 0.0, -1.0)):
+    return {"instance": "one", "disk": THRUST, "area": SWEPT, "centroid": list(center), "normal": list(normal)}
+
+
+def under_a_rotor(speed, on=None):
+    request = asked(box((-20, -20, -60), (20, 20, -20)), speed=speed, mesh_size=0.5, cells_across=2)
+    request["boundary"] = [{"instance": "nothing"}, on or rotor()]
+    request["reference"]["length"] = 0.254
+    return request
+
+
+def test_a_rotor_in_a_hover_draws_through_itself_what_its_momentum_says(solve):
+    answer, _surface = solve(under_a_rotor(0.0))
+    found = answer["measurements"]
+    assert found["induced_speed"] == pytest.approx(HOVER, rel=0.03)
+    assert found["ideal_power"] == pytest.approx(THRUST * HOVER, rel=0.03)
+    assert found["disk_loading"] == pytest.approx(THRUST / (SWEPT * 1e-6))
+    # What it leaves pushes down on what is under it, and by a part of the thrust; none of that is the thrust itself.
+    assert -0.1 * THRUST < found["force"][2] < -0.02 * THRUST
+    assert abs(found["force"][0]) < 0.01 * THRUST and abs(found["force"][1]) < 0.01 * THRUST
+    assert "stands still" in answer["notes"][0] and "not in the force on the object" in answer["notes"][1]
+    assert answer["findings"] == []
+
+
+def test_a_rotor_going_forward_moves_more_air_and_less_fast(solve):
+    speed = 2.0 * HOVER
+    answer, _surface = solve(under_a_rotor(speed))
+    # Glauert's: v sqrt(V^2 + v^2) = the hover's squared, for a stream across it.
+    induced = HOVER * math.sqrt(math.sqrt(4.0 + 1.0) - 2.0)
+    assert answer["measurements"]["induced_speed"] == pytest.approx(induced, rel=0.15)
+
+
+def test_a_rotor_is_given_cells_of_its_own_and_room_for_its_own_size():
+    case = around.Case(under_a_rotor(0.0))
+    drawn = case.box(0.5)
+    assert drawn.cell(drawn.swept[0]) <= 0.254 / mesh.DISK_CELLS
+    # The box is the rotor's, and not the post's, which is a sixth of it.
+    assert drawn.base == pytest.approx(mesh.WORLD_CELL * 0.254)
+    # The fastest there is, where the stream stands still: twice what goes through the rotor, behind it.
+    assert case.fast == pytest.approx(2.0 * HOVER) and case.pressing == pytest.approx(THRUST)
+
+
+def test_a_rotor_whose_sweep_is_not_known_is_refused():
+    nothing = {**rotor(), "area": 0.0}
+    with pytest.raises(support.ToolFailed, match="could not be read off its port"):
+        around.Case(under_a_rotor(0.0, on=nothing))
