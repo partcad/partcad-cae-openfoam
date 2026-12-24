@@ -33,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 # The meta-wrapper's directory is on 'sys.path' when PartCAD runs a script, and
 # 'cae_support' lives there: what every implementation does around its solver.
@@ -153,6 +154,20 @@ def environment():
     return env
 
 
+def _die_with_us():
+    """In a solver about to start: have the kernel end it when what started it is gone, however that went.
+
+    A run that is stopped has its script killed, and a solver it had started went
+    on for as long as it had iterations left, with nobody to read what it came to.
+    """
+    import ctypes
+
+    try:
+        ctypes.CDLL(None).prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
+    except (AttributeError, OSError):
+        pass
+
+
 def run(case, application, *arguments, log=None):
     """Run one OpenFOAM application on a case and return what it printed.
 
@@ -169,6 +184,7 @@ def run(case, application, *arguments, log=None):
             [application, *arguments, "-case", case],
             stdout=f,
             stderr=subprocess.STDOUT,
+            preexec_fn=_die_with_us if sys.platform.startswith("linux") else None,
             # OpenFOAM asks the shell where it is, and doubts it when the two differ.
             env=dict(env, PWD=os.path.realpath(case)),
             cwd=case,
@@ -192,6 +208,19 @@ _HEADER = """FoamFile
     object      %s;
 }
 """
+
+
+def kept_in(case):
+    """Where a run's case goes: `case`, or a directory of its own under `PARTCAD_OPENFOAM_CASE`, for who looks at one.
+
+    Its own, because several runs may be made at once - a check of two objects is -
+    and one would clear away what another was solving.
+    """
+    kept = os.environ.get("PARTCAD_OPENFOAM_CASE")
+    if not kept:
+        return case
+    os.makedirs(kept, exist_ok=True)
+    return tempfile.mkdtemp(prefix="run-", dir=kept)
 
 
 def write(case, relative, cls, body):

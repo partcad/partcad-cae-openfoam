@@ -65,8 +65,10 @@ cae:
     dockerImage: ghcr.io/partcad/partcad-cae-openfoam:e8822e84b375
     # How long a solve may be silent before PartCAD's client gives up on it, in
     # seconds: a flow is the slowest analysis there is, and the client's default
-    # is five minutes. PartCAD announces this window while the analysis runs.
-    timeout: 1800
+    # is five minutes. PartCAD announces this window while the analysis runs. A
+    # flow around something is solved on two meshes, and half a million cells
+    # take an hour on a machine with something else to do.
+    timeout: 7200
 
     # Every field below is a parameter of this implementation, handed to the
     # script as it stands. A package re-tunes any of them in a `cae:` section of
@@ -106,14 +108,32 @@ cae:
     poly_dual: true
     feature_angle: 70
 
-    # A flow around an object. `mesh_size` is there the size of a cell at the
-    # object, as a fraction of the object's largest dimension. What a bluff body
-    # leaves behind it seldom stands still, so it is solved for a number of
-    # iterations rather than until nothing moves: the force is the mean over the
-    # second half of them, and one whose mean still moved by more than `settled`
-    # of the stream's pressure on the object's shadow is a finding.
+    # A flow around an object. `mesh_size` is there how big a cell may be at the
+    # object, as a fraction of the object's largest dimension; the cells are the
+    # world's, halved until they are no bigger. What is thinner than
+    # `cells_across` of them, or a gap that is narrower, is given cells of its
+    # own, over `thin_levels` halvings at most, and is a finding where that is
+    # not enough. So is a surface more than `wall_share` of which has cells past
+    # where a wall function is one.
+    cells_across: 3
+    thin_levels: 2
+    wall_share: 0.25
+    # Solve it on a mesh twice as coarse as well, and say how much of the force
+    # that changes: past `mesh_sensitivity` of it is a finding. It takes a part of
+    # the time the solve itself does, and is what tells an answer from its mesh's:
+    # a rounded body on too coarse a mesh is pushed half as hard again as it is,
+    # with nothing else out of order.
+    mesh_study: true
+    mesh_sensitivity: 0.10
+
+    # What a bluff body leaves behind it seldom stands still, so it is solved for
+    # at most so many iterations. One that stands still before that is done; of
+    # any other the force is the mean over the second half of them. One whose mean still moved by more
+    # than `settled` of itself, or that swung by more than twice that about it,
+    # is a finding; so is a pressure whose residual is over `settled_residual`.
     iterations_around: 1000
     settled: 0.05
+    settled_residual: 0.01
     # How much of the stream's speed is gusts too small to see, as it comes in:
     # 0.01 is a good wind tunnel's, and the wind over open country 0.1 and more.
     turbulence_intensity: 0.01

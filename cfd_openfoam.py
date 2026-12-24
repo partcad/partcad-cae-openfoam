@@ -77,7 +77,7 @@ def process(path, request):
     try:
         if request.get("stream") is not None:
             with tempfile.TemporaryDirectory() as case:
-                case = os.environ.get("PARTCAD_OPENFOAM_CASE") or case
+                case = foam.kept_in(case)
                 return around_openfoam.analyse(
                     request, case, lambda *surface: _hand_over(path, request, *surface, location="face")
                 )
@@ -107,8 +107,7 @@ def _analyse(path, request):
         )
 
     with tempfile.TemporaryDirectory() as case:
-        # A directory to keep the case in, for whoever is debugging one by hand.
-        case = os.environ.get("PARTCAD_OPENFOAM_CASE") or case
+        case = foam.kept_in(case)
         msh = os.path.join(case, "part.msh")
         mesh = support.mesh(
             request,

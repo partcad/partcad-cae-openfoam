@@ -169,58 +169,103 @@ and is refused here.
 ### How it is solved
 
 1. The object is turned so that the stream is along X, and written as triangles, a body for each member. A stream from
-   another side is the same case with the object turned.
-2. `blockMesh` fills a box of the world: five of the object's lengths ahead of it, to its sides and over it, ten behind
-   it. `snappyHexMesh` cuts the object out, with cells of `mesh_size` of its length on it, twice that in its wake, and
-   its edges kept sharp. An object that fills more than 5 % of the box is refused.
-3. `simpleFoam` solves the averaged equations, with k-omega SST and wall functions; laminar where the Reynolds number
+   another side is the same case with the object turned, on the same cells.
+2. `blockMesh` fills a box of the world: five sizes ahead of what stands in it, to its sides and over it, and ten behind
+   it, a size being the largest dimension of **everything** in the scene. `snappyHexMesh` cuts the object out. The world's
+   cells are 0.4 of a size, and are halved until they are no bigger than `mesh_size` of the object's own largest
+   dimension at the object, and twice that in its wake. So `mesh_size` is a bound and `cell_size` what it came to: 0.035
+   gives the cells of 0.025. Three thinner layers lie on the object's surface, and its edges are kept sharp.
+3. A member that is thin, and a gap between the object and the ground, are given finer cells of their own: `cells_across`
+   of them across it, over `thin_levels` more halvings at most.
+4. `simpleFoam` solves the averaged equations, with k-omega SST and wall functions; laminar where the Reynolds number
    over the reference length is under 2000. The first fifth of the iterations is first order, since a solve begun at
    full accuracy can grow without end.
-4. The force is the pressure and the friction on the object's own faces, added up here from the fields. No function
-   object is used: Debian's OpenFOAM, which the image has, stops on any with `error in IOstream "sha1"`.
-5. What a bluff body leaves behind it seldom stands still. A solve that settles answers with where it settled, and any
-   other with the mean over the second half of its iterations. Where that mean still moves, by more than `settled` of
-   the stream's pressure on the object's shadow, is a **finding**, which fails the scenario whatever its `validation:`
-   says.
+5. The force is the pressure and the friction on the object's own faces, added up here from the fields. No function
+   object is used: Debian's OpenFOAM, which the image has, stops on any with `error in IOstream "sha1"`. It is looked at
+   forty times over the iterations. One that has stayed within half a percent for eight looks stands still, and is the
+   answer; of any other the mean over the second half of the iterations is.
 
-`quality` says how good it is: `cells`, `iterations`, `residual`, `blockage`, `y_plus`, and `force_drift`, how far the
-mean still moved.
+A member wholly inside others is in no stream: it bears nothing, and a note says so. Where two members meet there is an
+edge that is neither's: its places are kept on both, but it is not drawn as a line first, as an object's own edges are. It
+is a corner that holds the stream and not one that lets it go.
+
+### What is not in the stream
+
+**It comes in at one speed at every height, and as smooth as a tunnel's** (`turbulence_intensity: 0.01`). There is no
+profile of an atmosphere to ask for: no slower wind near the ground, no gusts, whatever a scenario calls its stream. The
+ground under it has the world's own coarse cells until the object is near, so no boundary layer grows on it either. To
+what stands on it, it is nearly a mirror: a cube on the ground is pushed like the half of a prism twice as tall, at the
+stream's full speed down to its foot. A tunnel's floor, or a field, has slower air there.
+
+### What says an answer cannot be trusted
+
+A finding, with no `limit`: it fails the scenario whatever its `validation:` says.
+
+| It is said when | |
+| --- | --- |
+| the force has not settled | its mean over the second half of the iterations moved by more than `settled` of itself, or it swung by more than twice that about its mean |
+| the equations are not solved | the pressure's residual is over `settled_residual` |
+| the mesh is too coarse for the object | fewer than `cells_across` cells across its thinnest member or its narrowest gap |
+| the mesh is too coarse at the wall | on more than `wall_share` of the surface the first cell is past where a wall function is one: 300 wall units, or a fifth of a boundary layer |
+| the answer is the mesh's | a mesh twice as coarse gives a force more than `mesh_sensitivity` away |
+| the fluid is squeezed | a gas past 0.3 of the speed of sound in it |
+
+What fills more than 5 % of the box is refused.
+
+`quality` has the numbers behind them: `cells`, `cell_size` (mm, at the object), `iterations`, `residual`, `blockage` (%),
+`force_drift` and `force_swing` (of the force), `y_plus`, `beyond_wall_function` (%) and `mesh_sensitivity` (%).
+
+**None of them says that an answer is right**, and `mesh_study` is the one that says most. The coarser mesh takes a part
+of the time the other does, so it is on unless a scenario says `mesh_study: false`: the Ahmed body below comes to 0.49 on
+the default mesh, two thirds over what was measured, and nothing else about that run is out of order.
 
 ### Measured
 
-Air at 10 m/s round a cube and a plate of one metre, and at 40 m/s round the Ahmed body, on Debian's v1912. The Reynolds
-numbers are 0.7 million and 2.8 million.
+Air at 10 m/s round a cube and a plate of one metre, and at 40 m/s round the Ahmed body, on Debian's v1912, each solved
+once per row with `mesh_study: false`. The Reynolds numbers are 0.7 million and 2.8 million. **Every row that was run is
+here**, and a row in italics is one whose own findings say not to trust it.
 
-| | `mesh_size` | Cells | Solver | `cd` | Published |
+| | `mesh_size` | Cells | `cd` | What it said of itself | Published |
 | --- | --- | --- | --- | --- | --- |
-| A cube in free air | 0.05 | 62,000 | 143 s | 1.04 | 1.05 [1] |
-| | 0.035 | 86,000 | 259 s | 1.06, did not settle (11 %) | |
-| A cube on the ground | 0.05 | 39,000 | 92 s | 1.20 | 1.05 [1] |
-| | 0.035 | 63,000 | 179 s | 1.28 | |
-| The same, an edge to the stream | 0.05 | 31,000 | 63 s | 0.92 | 0.80 [1] |
-| | 0.035 | 47,000 | 147 s | 0.83, did not settle (5.1 %) | |
-| A square plate, 50 mm thick | 0.05 | 50,000 | 66 s | 1.22 | 1.17 [1] |
-| | 0.035 | 67,000 | 163 s | 1.22 | |
-| The Ahmed body, 25° slant | 0.025 | 67,000 | 30 s | 0.41 | 0.285 [2], 0.299 [3] |
-| | 0.015 | 243,000 | 154 s | 0.316 | |
-| | 0.010 | 743,000 | 1,609 s | 0.280 | |
+| A cube on the ground, a face to the stream | *0.1* | *22,000* | *1.20* | *swings by 14 %, equations not solved, coarse at the wall* | 1.05 [1] |
+| | *0.05* | *47,000* | *1.28* | *swings by 51 %, equations not solved* | |
+| | *0.025* | *177,000* | *1.21* | *swings by 28 %, its mean still moved by 6 %* | |
+| The same, an edge to the stream | *0.05* | *51,000* | *0.90* | *equations not solved (0.021)* | 0.80 [1] |
+| | *0.025* | *208,000* | *0.92* | *equations not solved (0.012)* | |
+| A cube in free air | *0.1* | *38,000* | *1.11* | *coarse at the wall* | about 1.15 [2] |
+| | 0.05 | 71,000 | 1.09 | | |
+| | 0.025 | 243,000 | 1.07 | | |
+| A square plate, 50 mm thick, in free air | 0.05 | 154,000 | 1.22 | | 1.17 [1], 1.14 [3], 1.07 [3] |
+| | 0.025 | 258,000 | 1.22 | | |
+| The Ahmed body, 25° slant, on the ground | 0.05 | 44,000 | 0.49 | | 0.285 [4], 0.299 [5] |
+| | 0.025 | 91,000 | 0.35 | | |
+| | 0.0125 | 405,000 | 0.294 | | |
 
-The solver's time is on one core, and is not all there is: the 243,000 cells took 363 s with their mesh and the reading of
-the answer. The last row was stopped by hand at iteration 632, short of the residual the others stopped at, its drag
-unmoved to the third figure since iteration 290.
-
-[1] S. F. Hoerner, *Fluid-Dynamic Drag*, 1965, page 3-17, figure 32. The cubes were tested on a wind tunnel's floor, in
-whatever boundary layer it had; the ground here is one the stream comes to at full speed.
-[2] S. R. Ahmed, G. Ramm, G. Faltin, *Some Salient Features of the Time-Averaged Ground Vehicle Wake*, SAE 840300, 1984,
+[1] S. F. Hoerner, *Fluid-Dynamic Drag*, 1965, page 3-17, figures 32 and 33. The cubes were tested on a wind tunnel's
+floor.
+[2] D. I. Greenwell, *Modelling of Static Aerodynamics of Helicopter Underslung Loads*, ICAS 2008, figure 2, whose curve
+is ESDU 71016's: read off the plot.
+[3] X. Ortiz, D. Rival, D. Wood, Energies 2015, 8, 2438: ESDU 70015's formula, and their own measurement.
+[4] S. R. Ahmed, G. Ramm, G. Faltin, *Some Salient Features of the Time-Averaged Ground Vehicle Wake*, SAE 840300, 1984,
 as COMSOL's *Airflow over an Ahmed Body* tabulates it: 0.285, on stilts, which there are none of here.
-[3] W. Meile et al., as N. Ashton et al. tabulate it in *AhmedML*, arXiv 2407.20801, table 1: 0.299, and a lift
-coefficient of 0.345.
+[5] W. Meile et al., as N. Ashton et al. tabulate it in *AhmedML*, arXiv 2407.20801, table 1: 0.299, and a lift
+coefficient of 0.345, where the finest mesh here gives 0.26.
 
-So: within a few percent for a cube and a plate in free air, a seventh to a fifth over for a cube on the ground, and close
-for the Ahmed body on a fine mesh and far out on a coarse one. Something with a rounded nose and a tapered tail asks for a
-finer mesh than something the stream lets go of at its corners. Halve `mesh_size` before believing a number, and take a
-margin. An averaged solve says nothing of gusts,
-nor of the frequency a wake sheds at.
+What that shows, and what it does not:
+
+- **A cube on the ground is pushed too hard, by 15 to 22 %, and never settles.** The stream comes at it at full speed down
+  to its foot, off a floor with no boundary layer on it, which the tunnel's had (see "What is not in the stream"). Its wake
+  swings from side to side, which an averaged solve can only follow. None of the five runs is one to rely on, and each
+  says so.
+- **In free air the cube is 5 to 7 % under a curve read off a plot**, and the plate 4 % over what was measured. Neither moves
+  by more than 2 % between its two meshes.
+- **The Ahmed body has not stopped moving.** 0.294 is between the two published numbers, and that is no proof: it is 28 %
+  and then 16 % less with each halving of the mesh, and nothing here says where that ends. No row says so of itself, for each
+  is one mesh. With `mesh_study`, which is on unless it is switched off, all three are findings.
+
+So sharp-edged things in free air are answered to within several percent on the default mesh. Something the stream follows
+round a curve and lets go of on a slope is not, on any mesh here. For what stands on the ground, take a margin of a
+quarter. An averaged solve says nothing of gusts, nor of the frequency a wake sheds at.
 
 ## Parameters
 
@@ -242,11 +287,17 @@ Of a flow around an object, whose fluid is its scene's:
 
 | parameter | default | meaning |
 | --- | --- | --- |
-| `mesh_size` | 0.05 | how big a cell is at the object, as a fraction of the object's largest dimension |
-| `iterations_around` | 1000 | iterations it is solved for, unless it settles first |
+| `mesh_size` | 0.05 | how big a cell may be at the object, as a fraction of the object's largest dimension |
+| `cells_across` | 3 | how many cells there have to be across what is thin or narrow |
+| `thin_levels` | 2 | how many times more its cells may be halved for that |
+| `wall_share` | 0.25 | how much of the surface may have its first cell past where a wall function is one |
+| `mesh_study` | true | solve on a mesh twice as coarse as well, and say how far the force moved |
+| `mesh_sensitivity` | 0.10 | how far it may, over the force |
+| `iterations_around` | 1000 | iterations it is solved for, unless its force stands still first |
 | `residual` | 1e-6 | initial residual below which it has |
-| `settled` | 0.05 | how far the mean force may still move, over the stream's pressure on the object's shadow |
-| `turbulence_intensity` | 0.01 | the gusts too small to see that the stream comes in with, over its speed |
+| `settled` | 0.05 | how far the mean force may still move, over the force; it may swing by twice that |
+| `settled_residual` | 0.01 | what the pressure's residual has to be under, where it has not settled |
+| `turbulence_intensity` | 0.01 | the gusts too small to see that the stream comes in with, over its speed; more than nought |
 
 ## What it needs
 
@@ -296,12 +347,13 @@ everywhere. Where OpenFOAM, gmsh and build123d are all present, the example pipe
 measurements compared with Hagen-Poiseuille, and solved again with too few iterations to settle, which has
 to be a finding with no `limit`; elsewhere those two are skipped.
 
-`test_around.py` is the same for a flow around an object. Where OpenFOAM is, it solves nine coarse ones in a minute, and
-holds them to what is true of any mesh: that the force is the one on the surface that is drawn, that a stream from
+`test_around.py` is the same for a flow around an object: how big the box is, how fine its cells are, what is thin, narrow
+or hidden, and each finding above are checked by hand. Where OpenFOAM is, it solves a dozen coarse flows in some minutes,
+and holds them to what is true of any mesh: that the force is the one on the surface that is drawn, that a stream from
 another side is the same flow turned, that the members' forces add up, that what stands behind a wall is sheltered.
 
-To keep a case for inspection, set `PARTCAD_OPENFOAM_CASE` to an empty directory before the daemon
-starts: the analysis writes its case there instead of into a temporary directory.
+To keep a case for inspection, set `PARTCAD_OPENFOAM_CASE` to a directory before the daemon
+starts: each analysis writes its case into a directory of its own there, instead of into a temporary one.
 
 ## License
 

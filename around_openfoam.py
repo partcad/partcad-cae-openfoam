@@ -16,18 +16,24 @@ turned into that frame, in metres, before OpenFOAM sees it, and what comes back 
 turned out of it. A stream from another side is then the same case with the object
 turned, rather than a box the stream crosses at a slant.
 
-**The mesh.** `blockMesh` fills the box with cubes and `snappyHexMesh` cuts the
-object out of it, from its surface as triangles: a body each, so that the force on
-each is had. A mesh cut out this way takes what an assembly is - solids that
-touch, that overlap by a thread, that leave gaps - where a boolean of the world and
-the object, for a mesher of volumes, would not. Edges are kept sharp, since where
-a bluff body lets the stream go is most of its drag.
+**The mesh** (`around_mesh`). `blockMesh` fills the box with cubes and `snappyHexMesh`
+cuts the object out of it, from its surface as triangles: a body each, so that the
+force on each is had. A mesh cut out this way takes what an assembly is - solids
+that touch, that overlap by a thread, that leave gaps - where a boolean of the world
+and the object, for a mesher of volumes, would not. Edges are kept sharp, since
+where a bluff body lets the stream go is most of its drag.
 
 **The solve.** `simpleFoam`, the averaged equations with k-omega SST and wall
 functions, or laminar below a Reynolds number where there is no turbulence to
 model. What a bluff body leaves behind it is not steady, and an averaged solve of it
 seldom stops moving: so what is judged is the force, over the last of the
 iterations, and its mean over them is what is answered.
+
+**What says it cannot be trusted** is a finding with no `limit`, which fails a
+scenario whatever its `validation:` says: a force that had not settled, a mesh with
+too few cells across what is thin or narrow, cells at the wall further out than a
+wall function reaches, a fluid too fast to be incompressible, and an answer that
+another mesh does not give.
 """
 
 import math
@@ -35,20 +41,11 @@ import os
 import re
 import shutil
 
+import around_mesh as mesh
 import openfoam_common as foam
 from openfoam_common import support
 
-# How far the box goes past the object, in its own size: ahead of it, behind it,
-# to its sides and over it.
-AHEAD = 5.0
-BEHIND = 10.0
-ASIDE = 5.0
-
-# How big the cells of the open world are, in the object's size: as near as
-# halving the ones at the object comes to it. A wake is a halving short of those.
-WORLD_CELL = 0.4
-
-# How much of the box the object may fill: past this the stream is squeezed
+# How much of the box everything in it may fill: past this the stream is squeezed
 # between the two, and the answer is of a duct.
 BLOCKAGE = 0.05
 
@@ -64,8 +61,26 @@ WARM_UP = 0.2
 # Past this many times the stream's pressure on the object's shadow, a force is
 # no force: a flow that grew without end has numbers too.
 ABSURD = 20.0
-# How often one of those is written, to be read.
-SAMPLE_EVERY = 10
+# How many times the force is looked at over all of the iterations, and how few of them say nothing.
+SAMPLES = 40
+FEWEST = 5
+# A force that stayed within this much of its mean over this many looks stands still, and is not solved for any longer.
+STILL, LOOKS = 0.005, 8
+# How far one of them may be from their mean, in what their mean may still have moved.
+SWING = 2.0
+# A force smaller than this much of the stream's pressure on the shadow is none, and is not what one is held against.
+NO_FORCE = 0.02
+
+# Faster than this much of the speed of sound, a gas is no longer incompressible.
+MACH = 0.3
+# Which is known of a gas from how dense it is under the air's own pressure: of one with two atoms, near enough.
+GAS_BELOW = 20.0
+RATIO_OF_HEATS, ATMOSPHERE = 1.4, 101325.0
+
+# Where a wall function is one: this many of the lengths a turbulent wall is
+# measured in, and not past a fifth of the way through the boundary layer.
+Y_PLUS = (30.0, 300.0)
+IN_LAYER = 0.2
 
 C_MU = 0.09
 
@@ -92,210 +107,8 @@ def up_of(world):
     return -gravity / size if size > 0 else np.asarray([0.0, 0.0, 1.0])
 
 
-def members_of(shape, names):
-    """What an assembly's members are, in the order of `names`; the whole object where it has none."""
-    if not names:
-        return {"object": shape}
-    from OCP.TopoDS import TopoDS_Iterator
-
-    found, each = [], TopoDS_Iterator(shape)
-    while each.More():
-        found.append(each.Value())
-        each.Next()
-    if len(found) != len(names):
-        raise support.ToolFailed("The assembly has %d members and its shape %d" % (len(names), len(found)))
-    return {"body%d" % index: member for index, member in enumerate(found)}
-
-
-def write_stl(path, name, triangles):
-    """Triangles as an ASCII STL of one solid, which is what names a patch for snappyHexMesh."""
-    import numpy as np
-
-    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
-    sizes = np.linalg.norm(normals, axis=1)
-    keep = sizes > 0
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        f.write("solid %s\n" % name)
-        for normal, corners in zip(normals[keep] / sizes[keep][:, None], triangles[keep]):
-            f.write("facet normal %.7g %.7g %.7g\nouter loop\n" % tuple(normal))
-            for corner in corners:
-                f.write("vertex %.9g %.9g %.9g\n" % tuple(corner))
-            f.write("endloop\nendfacet\n")
-        f.write("endsolid %s\n" % name)
-
-
-class Box:
-    """The part of the world that is solved in: its corners, its cells, and where the wake is refined."""
-
-    def __init__(self, low, high, everything, floor, cell):
-        size = float(max(high - low))
-        self.size = size
-        # Room for the object, and for whatever stands beside it.
-        near, far = everything
-        self.low = [
-            min(low[0] - AHEAD * size, near[0] - size),
-            min(low[1] - ASIDE * size, near[1] - size),
-            low[2] - ASIDE * size if floor is None else floor,
-        ]
-        self.high = [
-            max(high[0] + BEHIND * size, far[0] + size),
-            max(high[1] + ASIDE * size, far[1] + size),
-            max(high[2] + ASIDE * size, far[2] + size),
-        ]
-        self.levels = max(int(round(math.log2(WORLD_CELL * size / cell))), 1)
-        self.base = cell * 2**self.levels
-        self.cells = [max(int(round((b - a) / self.base)), 2) for a, b in zip(self.low, self.high)]
-        span = [0.5 * size, 0.5 * size, 0.5 * size]
-        self.wake = (
-            [a - s for a, s in zip(low, span)],
-            [high[0] + 3.0 * size, high[1] + span[1], high[2] + span[2]],
-        )
-
-    @property
-    def section(self):
-        return (self.high[1] - self.low[1]) * (self.high[2] - self.low[2])
-
-
-def _vector(values):
-    return "(%s)" % " ".join("%.9g" % float(value) for value in values)
-
-
-def _write_mesh_dictionaries(case, box, surfaces):
-    """`blockMeshDict`, `surfaceFeatureExtractDict` and `snappyHexMeshDict`, for the surfaces {name: file}."""
-    (x0, y0, z0), (x1, y1, z1) = box.low, box.high
-    corners = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0), (x0, y0, z1), (x1, y0, z1), (x1, y1, z1)]
-    corners.append((x0, y1, z1))
-    foam.write(
-        case,
-        "system/blockMeshDict",
-        "dictionary",
-        """
-convertToMeters 1;
-vertices ( %s );
-blocks ( hex (0 1 2 3 4 5 6 7) (%d %d %d) simpleGrading (1 1 1) );
-edges ();
-boundary
-(
-    inlet { type patch; faces ((0 4 7 3)); }
-    outlet { type patch; faces ((1 2 6 5)); }
-    floor { type wall; faces ((0 3 2 1)); }
-    sides { type patch; faces ((0 1 5 4) (3 7 6 2) (4 5 6 7)); }
-);
-""" % (" ".join(_vector(corner) for corner in corners), *box.cells),
-    )
-    foam.write(
-        case,
-        "system/surfaceFeatureExtractDict",
-        "dictionary",
-        "\n"
-        + "\n".join(
-            "%s { extractionMethod extractFromSurface; extractFromSurfaceCoeffs { includedAngle 150; } "
-            "subsetFeatures { nonManifoldEdges yes; openEdges yes; } writeObj no; }" % file
-            for file in surfaces.values()
-        )
-        + "\n",
-    )
-    # Upstream of everything, and on no face of the box's own cells.
-    inside = [
-        a + (0.5 + 0.0137 * (k + 1)) * (b - a) / count
-        for k, (a, b, count) in enumerate(zip(box.low, box.high, box.cells))
-    ]
-    foam.write(
-        case,
-        "system/snappyHexMeshDict",
-        "dictionary",
-        """
-castellatedMesh true;
-snap true;
-addLayers false;
-geometry
-{
-%s
-    wake { type searchableBox; min %s; max %s; }
-}
-castellatedMeshControls
-{
-    maxLocalCells 20000000;
-    maxGlobalCells 20000000;
-    minRefinementCells 0;
-    nCellsBetweenLevels 3;
-    maxLoadUnbalance 0.1;
-    resolveFeatureAngle 30;
-    allowFreeStandingZoneFaces false;
-    features ( %s );
-    refinementSurfaces { %s }
-    refinementRegions { wake { mode inside; levels ((1e15 %d)); } }
-    locationInMesh %s;
-}
-snapControls
-{
-    nSmoothPatch 3;
-    tolerance 2.0;
-    nSolveIter 50;
-    nRelaxIter 5;
-    nFeatureSnapIter 10;
-    implicitFeatureSnap false;
-    explicitFeatureSnap true;
-    multiRegionFeatureSnap true;
-}
-addLayersControls
-{
-    relativeSizes true;
-    layers {}
-    expansionRatio 1.2;
-    finalLayerThickness 0.5;
-    minThickness 0.1;
-    nGrow 0;
-    featureAngle 60;
-    nRelaxIter 3;
-    nSmoothSurfaceNormals 1;
-    nSmoothNormals 3;
-    nSmoothThickness 10;
-    maxFaceThicknessRatio 0.5;
-    maxThicknessToMedialRatio 0.3;
-    minMedianAxisAngle 90;
-    nBufferCellsNoExtrude 0;
-    nLayerIter 50;
-}
-meshQualityControls
-{
-    maxNonOrtho 65;
-    maxBoundarySkewness 20;
-    maxInternalSkewness 4;
-    maxConcave 80;
-    minVol 1e-30;
-    minTetQuality 1e-15;
-    minArea -1;
-    minTwist 0.02;
-    minDeterminant 0.001;
-    minFaceWeight 0.05;
-    minVolRatio 0.01;
-    minTriangleTwist -1;
-    nSmoothScale 4;
-    errorReduction 0.75;
-    relaxed { maxNonOrtho 75; }
-}
-mergeTolerance 1e-6;
-"""
-        % (
-            "\n".join("    %s { type triSurfaceMesh; name %s; }" % (file, name) for name, file in surfaces.items()),
-            _vector(box.wake[0]),
-            _vector(box.wake[1]),
-            " ".join(
-                '{ file "%s.eMesh"; level %d; }' % (os.path.splitext(file)[0], box.levels) for file in surfaces.values()
-            ),
-            " ".join(
-                "%s { level (%d %d); patchInfo { type wall; } }" % (name, box.levels, box.levels) for name in surfaces
-            ),
-            box.levels - 1,
-            _vector(inside),
-        ),
-    )
-
-
-def _control(end):
-    """The `controlDict` of a solve that stops at iteration `end`, keeping the last part of its fields."""
+def _control(end, every):
+    """The `controlDict` of a solve that goes on to iteration `end`, writing its fields each `every` of them."""
     return """
 application     simpleFoam;
 startFrom       latestTime;
@@ -304,12 +117,12 @@ endTime         %d;
 deltaT          1;
 writeControl    timeStep;
 writeInterval   %d;
-purgeWrite      %d;
+purgeWrite      0;
 writeFormat     ascii;
-writePrecision  8;
+writePrecision  9;
 writeCompression off;
 runTimeModifiable false;
-""" % (end, SAMPLE_EVERY, max(int(end * TAIL) // SAMPLE_EVERY, 2))
+""" % (end, every)
 
 
 SCHEMES = """
@@ -331,24 +144,41 @@ wallDist { method meshWave; }
 
 
 def _solve(case, iterations):
-    """Run the solver, warmed up first, and return what it printed at last."""
-    warm = SAMPLE_EVERY * max(int(iterations * WARM_UP) // SAMPLE_EVERY, 1)
+    """Run the solver, stopping at each iteration whose force is looked at: yields (time, its residual, settled).
+
+    For as long as it is asked for another. The fields of one of them are taken away
+    once the next is there: a fine mesh's are hundreds of megabytes each.
+    """
+    warm = max(int(iterations * WARM_UP), 1)
+    every = max(iterations // SAMPLES, 1)
+    stops = [warm] if warm < iterations else []
+    looked_at = list(range(iterations, warm if stops else 0, -every))
+    before = None
     try:
-        if warm < iterations:
-            foam.write(case, "system/controlDict", "dictionary", _control(warm))
-            foam.write(case, "system/fvSchemes", "dictionary", SCHEMES % "upwind")
-            foam.run(case, "simpleFoam", log="log.warmUp")
-        foam.write(case, "system/controlDict", "dictionary", _control(iterations))
-        foam.write(case, "system/fvSchemes", "dictionary", SCHEMES % "linearUpwindV grad(U)")
-        return foam.run(case, "simpleFoam")
+        for end in sorted({*stops, *looked_at}):
+            foam.write(case, "system/controlDict", "dictionary", _control(end, end))
+            warming = end <= warm and warm < iterations
+            foam.write(
+                case, "system/fvSchemes", "dictionary", SCHEMES % ("upwind" if warming else "linearUpwindV grad(U)")
+            )
+            log = foam.run(case, "simpleFoam", log="log.warmUp" if warming else "log.simpleFoam")
+            time = foam.times(case)[-1]
+            settled = "SIMPLE solution converged" in log and not warming
+            if before not in (None, time):
+                shutil.rmtree(os.path.join(case, before), ignore_errors=True)
+            before = time
+            if settled or end in looked_at:
+                yield time, _residual(log), settled
+            if settled:
+                return
     except support.ToolFailed as e:
         if "sigFpe" in str(e):
             # What a division by nothing says of a flow, and not of the program.
-            raise support.ToolFailed(
-                "The flow grew without end instead of settling: refine the mesh ('mesh_size'), or make the object "
-                "simpler"
-            ) from e
+            raise support.ToolFailed(GREW) from e
         raise
+
+
+GREW = "The flow grew without end instead of settling: refine the mesh ('mesh_size'), or make the object simpler"
 
 
 def _write_solver(case, request, speed, nu, walls, floor, turbulent):
@@ -358,15 +188,9 @@ def _write_solver(case, request, speed, nu, walls, floor, turbulent):
     package's image has, stops on any ('error in IOstream "sha1"'). The fields of
     the last iterations are written instead, and `Walls` adds the forces up.
     """
-    iterations = int(request.get("iterations_around", 1000))
     residual = float(request.get("residual", 1e-6))
-    foam.write(
-        case,
-        "system/controlDict",
-        "dictionary",
-        _control(iterations),
-    )
-    foam.write(case, "system/fvSchemes", "dictionary", SCHEMES % "linearUpwindV grad(U)")
+    foam.write(case, "system/controlDict", "dictionary", _control(1, 1))
+    foam.write(case, "system/fvSchemes", "dictionary", SCHEMES % "upwind")
     foam.write(
         case,
         "system/fvSolution",
@@ -398,8 +222,13 @@ relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } }
         ),
     )
 
-    stream = _vector([speed, 0, 0])
+    stream = mesh.vector([speed, 0, 0])
     intensity = float(request.get("turbulence_intensity", 0.01))
+    if turbulent and not intensity > 0:
+        raise support.ToolFailed(
+            "A stream with no turbulence at all in it has none to model: state a 'turbulence_intensity' over 0, which "
+            "for a stream as still as a good wind tunnel's is 0.001"
+        )
     k = 1.5 * (intensity * speed) ** 2
     # What the stream carries in: ten times the fluid's own viscosity, as a tunnel's does.
     omega = k / (10.0 * nu)
@@ -483,7 +312,7 @@ relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } }
 
 
 class Walls:
-    """The object's own faces in the mesh: where each is, which way it looks, and the cell the stream is in before it."""
+    """The object's own faces in the mesh: where each is, which way it looks, and the cell before it."""
 
     def __init__(self, case, bodies):
         import numpy as np
@@ -560,16 +389,20 @@ class Walls:
         if turbulent:
             for index, name in enumerate(self.bodies):
                 mine = self.whose == index
-                thick[mine] += np.asarray(foam.read_patch(case, time, "nut", name) or [0.0])
+                eddies = np.asarray(foam.read_patch(case, time, "nut", name) or [], dtype=float)
+                if len(eddies) not in (1, int(mine.sum())):
+                    # Its friction left out in silence would be an answer that looks like one.
+                    raise support.ToolFailed("OpenFOAM's 'nut' on %s cannot be read" % name)
+                thick[mine] += eddies
         friction = thick / self.away * self.size
         return pressure, (pressure * self.size)[:, None] * self.into + friction[:, None] * along
 
     def y_plus(self, case, time, nu):
-        """How far the cells on the walls are from them, in the lengths a turbulent wall is measured in: the mean."""
+        """How far a wall is from the middle of its cell, in the lengths a turbulent one is measured in."""
         import numpy as np
 
         k = np.maximum(foam.read_field(case, time, "k", self.cells)[self.behind], 0.0)
-        return float((C_MU**0.25 * np.sqrt(k) * self.away / nu * self.size).sum() / self.size.sum())
+        return C_MU**0.25 * np.sqrt(k) * self.away / nu
 
     def triangles(self):
         """Every face as triangles of its own points: (points, triangles, which face each is of)."""
@@ -586,14 +419,229 @@ class Walls:
         return np.asarray(points), np.asarray(triangles, dtype=int), np.asarray(faces, dtype=int)
 
 
-def settled(history, scale):
-    """The mean of a history, and how far its first half's mean is from its second's as a fraction of `scale`."""
+def settled(history, pressing):
+    """The mean of a history of the force, how far that still moved, and how far the force swings about it.
+
+    Both are over the force itself. One that is next to none, beside `pressing`, what
+    the stream presses on the object's shadow with, is held against that instead: what
+    a flow leaves of nothing swings as it likes.
+    """
     import numpy as np
 
-    history = np.asarray(history)
-    half = max(len(history) // 2, 1)
+    history = np.asarray(history, dtype=float)
+    mean = history.mean(axis=0)
+    scale = max(float(np.linalg.norm(mean)), NO_FORCE * pressing)
+    if len(history) < 2 or scale <= 0:
+        return mean, 0.0, 0.0
+    half = len(history) // 2
     moved = float(np.linalg.norm(history[:half].mean(axis=0) - history[-half:].mean(axis=0)))
-    return history.mean(axis=0), moved / scale if scale > 0 else 0.0
+    swing = float(np.linalg.norm(history - mean, axis=1).max())
+    return mean, moved / scale, swing / scale
+
+
+def _trust(message):
+    """A finding that says the numbers cannot be relied on: with no `limit`, no `validation:` stands in for it."""
+    return {"severity": "error", "message": message}
+
+
+class Case:
+    """One point of a scenario, in the stream's own axes and in metres: what is in the flow, and what it is asked."""
+
+    def __init__(self, request):
+        import flow_shape
+        import numpy as np
+
+        self.request = request
+        world, stream = request["world"], request["stream"]
+        medium = world["medium"]
+        self.density, viscosity = float(medium["density"]), medium.get("viscosity")
+        if viscosity is None:
+            raise support.ToolFailed("The medium '%s' states no 'viscosity'" % medium.get("material"))
+        self.speed, self.nu = float(stream["speed"]), float(viscosity) / self.density
+        up = up_of(world)
+        self.turn = turn = axes_of(stream["direction"], up)
+        self.ground = request.get("ground")
+        if self.ground and abs(float(turn[0] @ up)) > 1e-6:
+            raise support.ToolFailed(
+                "The stream goes into the ground, or out of it: state 'ground: none' for a stream with a 'pitch'"
+            )
+        members = request.get("bodies") or []
+        self.members = members
+        own = {
+            name: flow_shape.triangles_of(shape) * 1e-3
+            for name, shape in mesh.members_of(request["wrapped"], members).items()
+        }
+        beside = {}
+        if request.get("surroundings") is not None:
+            beside["surroundings"] = flow_shape.triangles_of(request["surroundings"]) * 1e-3
+        # Their sizes are along the scene's axes, and so the same from whichever side the stream comes.
+        self.size = mesh.extent_of(np.concatenate(list(own.values())))
+        self.whole = mesh.extent_of(np.concatenate([*own.values(), *beside.values()]))
+        self.bodies = {name: each @ turn.T for name, each in own.items()}
+        self.others = {name: each @ turn.T for name, each in beside.items()}
+        self.names = {name: member for name, member in zip(self.bodies, members)}
+        self.names["surroundings"] = "what stands beside it"
+        corners = np.concatenate([each.reshape(-1, 3) for each in self.bodies.values()])
+        self.low, self.high = corners.min(axis=0), corners.max(axis=0)
+        every = np.concatenate([each.reshape(-1, 3) for each in [*self.bodies.values(), *self.others.values()]])
+        self.everything = every.min(axis=0), every.max(axis=0)
+        self.floor = float(world["ground"]["height"]) * 1e-3 if self.ground else None
+        if self.floor is not None and self.low[2] < self.floor - 1e-4:
+            raise support.ToolFailed("The object is %.3g m under the ground it stands on" % (self.floor - self.low[2]))
+        self.length = float(request["reference"]["length"])
+        self.point = turn @ (np.asarray(request["reference"]["point"], dtype=float) * 1e-3)
+        self.turbulent = self.speed * self.length / self.nu >= LAMINAR_BELOW
+        self.pressing = 0.5 * self.density * self.speed**2 * float(request["silhouette"]["area"]) * 1e-6
+        self.shadow = mesh.shadow_of(np.concatenate([*self.bodies.values(), *self.others.values()]))
+        self.survey = mesh.Survey(self.bodies, self.others, self.floor)
+
+    @property
+    def mach(self):
+        """How fast the stream is beside the speed of sound in it, for a gas; None for a liquid."""
+        if self.density >= GAS_BELOW:
+            return None
+        return self.speed / math.sqrt(RATIO_OF_HEATS * ATMOSPHERE / self.density)
+
+    def box(self, mesh_size):
+        """The box it is solved in, with its cells: refused where what stands in it is most of a duct."""
+        box = mesh.Box(self.low, self.high, self.everything, self.floor, self.size, self.whole, mesh_size)
+        self.blockage = self.shadow / box.section
+        if self.blockage > BLOCKAGE:
+            raise support.ToolFailed(
+                "What stands in the stream fills %.1f %% of it as it is solved" % (100.0 * self.blockage)
+            )
+        across, finer = float(self.request.get("cells_across", 3)), int(self.request.get("thin_levels", 2))
+        box.resolve(self.survey, across, finer)
+        return box
+
+
+class Answer:
+    """What one mesh of a case came to, in the stream's axes."""
+
+    def __init__(self, asked, case, mesh_size, iterations):
+        import numpy as np
+
+        self.box = box = asked.box(mesh_size)
+        clear(case)
+        surfaces = {}
+        for name, triangles in {**asked.bodies, **asked.others}.items():
+            surfaces[name] = "%s.stl" % name
+            mesh.write_stl(os.path.join(case, "constant", "triSurface", surfaces[name]), name, triangles)
+        mesh.write_dictionaries(case, box, surfaces)
+        _write_solver(case, asked.request, asked.speed, asked.nu, list(surfaces), asked.ground, asked.turbulent)
+        foam.run(case, "blockMesh")
+        foam.run(case, "surfaceFeatureExtract")
+        foam.run(case, "snappyHexMesh", "-overwrite")
+        # snappyHexMesh leaves fields of its own beside ours, which the solver has no use for.
+        for left in ("cellLevel", "pointLevel", "thickness", "nSurfaceLayers", "thicknessFraction"):
+            extra = os.path.join(case, "0", left)
+            if os.path.exists(extra):
+                os.remove(extra)
+
+        patches = foam.read_boundary(case)
+        self.met = [name for name in asked.bodies if patches.get(name, (None, 0, 0))[2]]
+        lost = [name for name in asked.bodies if name not in self.met and name not in asked.survey.hidden]
+        if lost or not self.met:
+            raise support.ToolFailed(
+                "The mesh has nothing of %s: make 'mesh_size' smaller than the thinnest of the object"
+                % ", ".join(asked.names.get(each, "the object") for each in lost or asked.bodies)
+            )
+        self.walls = walls = Walls(case, self.met)
+        density, count = asked.density, len(self.met)
+        allowed = float(asked.request.get("settled_residual", 0.01))
+        times, pushed, turned, pressures = [], [], [], []
+        for time, residual, still in _solve(case, iterations):
+            pressure, force = walls.load(case, time, asked.nu, asked.turbulent)
+            turning = np.cross(walls.at - asked.point, force * density)
+            times.append(int(time))
+            pushed.append([(force[walls.whose == index] * density).sum(axis=0) for index in range(count)])
+            turned.append([turning[walls.whose == index].sum(axis=0) for index in range(count)])
+            pressures.append(pressure * density)
+            self.time, self.residual, self.still = time, residual, still
+            if still or (
+                len(times) >= LOOKS
+                and (residual is None or residual < allowed)
+                and settled(np.asarray(pushed[-LOOKS:]).sum(axis=1), asked.pressing)[2] < STILL
+            ):
+                break
+        # What it came to where it stands still, and otherwise what it went through over the last of the iterations.
+        # What it was on the way there is no part of it.
+        looked = 1 if still else LOOKS if times[-1] < iterations else sum(t > times[-1] * (1 - TAIL) for t in times)
+        self.pushed, self.turned = np.asarray(pushed[-looked:]), np.asarray(turned[-looked:])
+        self.pressure = np.mean(pressures[-looked:], axis=0)
+        self.window = times[-1] - times[-looked]
+        self.force, self.moved, self.swing = settled(self.pushed.sum(axis=1), asked.pressing)
+        if not np.isfinite(self.force).all() or float(np.linalg.norm(self.force)) > ABSURD * asked.pressing:
+            raise support.ToolFailed(GREW)
+        self.moment = self.turned.sum(axis=1).mean(axis=0)
+        self.wall = walls.y_plus(case, time, asked.nu) if asked.turbulent else None
+
+    def untrusted(self, asked):
+        """What says that these numbers are not to be relied on, as findings."""
+        request, findings = asked.request, []
+        limit = float(request.get("settled", 0.05))
+        if not self.still:
+            count = len(self.pushed)
+            if count < FEWEST:
+                findings.append(
+                    _trust(
+                        "The force was looked at %d time(s), which says nothing of whether it had settled. Raise "
+                        "'iterations_around'" % count
+                    )
+                )
+            elif self.moved > limit or self.swing > SWING * limit:
+                findings.append(
+                    _trust(
+                        "The force did not settle: over the last %d iterations its mean still moved by %.1f %% of it, "
+                        "with %.1f %% allowed, and it swung by %.1f %% about that, with %.1f %% allowed. Raise "
+                        "'iterations_around', or refine the mesh ('mesh_size')"
+                        % (self.window, 100 * self.moved, 100 * limit, 100 * self.swing, 100 * SWING * limit)
+                    )
+                )
+            allowed = float(request.get("settled_residual", 0.01))
+            if self.residual is not None and self.residual > allowed:
+                findings.append(
+                    _trust(
+                        "The equations are not solved: the pressure's residual was still %.2g after %s iterations, "
+                        "with %.2g allowed" % (self.residual, self.time, allowed)
+                    )
+                )
+        across = float(request.get("cells_across", 3))
+        for what, cells in self.box.unresolved(asked.survey, across, asked.names)[:1]:
+            findings.append(
+                _trust(
+                    "The mesh is too coarse for the object: %s has %.1f cells across it, and %.3g are the fewest that "
+                    "say anything of the flow there. Refine the mesh ('mesh_size'), or let it be refined further "
+                    "where the object is thin ('thin_levels')" % (what, cells, across)
+                )
+            )
+        if self.wall is not None:
+            beyond = self.beyond(asked)
+            most = float(request.get("wall_share", 0.25))
+            if beyond > most:
+                findings.append(
+                    _trust(
+                        "The cells on %.0f %% of the object are too thick for the wall function that stands for what "
+                        "is under them, with %.0f %% allowed: friction, and where a rounded surface lets the stream "
+                        "go, are not to be believed. Refine the mesh ('mesh_size')" % (100 * beyond, 100 * most)
+                    )
+                )
+        return findings
+
+    def reach(self, asked):
+        """How far from a wall a wall function is one, in the lengths a turbulent wall is measured in."""
+        import numpy as np
+
+        # A boundary layer's own thickness over a flat plate, and the friction under it (Prandtl's one-fifth laws).
+        reynolds = asked.speed * asked.length / asked.nu
+        layer = 0.37 * asked.length * reynolds**-0.2
+        friction = asked.speed * np.sqrt(0.5 * 0.0592 * reynolds**-0.2)
+        return max(Y_PLUS[1], IN_LAYER * layer * friction / asked.nu)
+
+    def beyond(self, asked):
+        """How much of the surface has its cells further out than that."""
+        far = self.wall > self.reach(asked)
+        return float(self.walls.size[far].sum() / self.walls.size.sum())
 
 
 def analyse(request, case, hand_over):
@@ -602,148 +650,91 @@ def analyse(request, case, hand_over):
     `hand_over` takes the object's surface: its points in the scene's frame, in
     metres, its triangles, and the pressure on each, in Pa.
     """
-    import flow_shape
     import numpy as np
 
-    world, stream = request["world"], request["stream"]
-    medium = world["medium"]
-    density, viscosity = float(medium["density"]), medium.get("viscosity")
-    if viscosity is None:
-        raise support.ToolFailed("The medium '%s' states no 'viscosity'" % medium.get("material"))
-    speed, nu = float(stream["speed"]), float(viscosity) / density
-    up = up_of(world)
-    turn = axes_of(stream["direction"], up)
-    ground = request.get("ground")
-    if ground and abs(float(turn[0] @ up)) > 1e-6:
-        raise support.ToolFailed(
-            "The stream goes into the ground, or out of it: state 'ground: none' for a stream with a 'pitch'"
-        )
-
-    names = request.get("bodies") or []
-    bodies = {
-        name: flow_shape.triangles_of(shape) @ turn.T * 1e-3
-        for name, shape in members_of(request["wrapped"], names).items()
-    }
-    others = {}
-    if request.get("surroundings") is not None:
-        others["surroundings"] = flow_shape.triangles_of(request["surroundings"]) @ turn.T * 1e-3
-    corners = np.concatenate([each.reshape(-1, 3) for each in bodies.values()])
-    low, high = corners.min(axis=0), corners.max(axis=0)
-    every = np.concatenate([each.reshape(-1, 3) for each in [*bodies.values(), *others.values()]])
-    floor = float(world["ground"]["height"]) * 1e-3 if ground else None
-    if floor is not None and low[2] < floor - 1e-4:
-        raise support.ToolFailed("The object is %.3g m under the ground it stands on" % (floor - low[2]))
-    cell = float(request.get("mesh_size", 0.05)) * float(max(high - low))
-    box = Box(low, high, (every.min(axis=0), every.max(axis=0)), floor, cell)
-    blockage = float(request["silhouette"]["area"]) * 1e-6 / box.section
-    if blockage > BLOCKAGE:
-        raise support.ToolFailed("The object fills %.1f %% of the stream it is solved in" % (100.0 * blockage))
-
-    clear(case)
-    surfaces = {}
-    for name, triangles in {**bodies, **others}.items():
-        surfaces[name] = "%s.stl" % name
-        write_stl(os.path.join(case, "constant", "triSurface", surfaces[name]), name, triangles)
-    reference = request["reference"]
-    length = float(reference["length"])
-    turbulent = speed * length / nu >= LAMINAR_BELOW
-    point = turn @ (np.asarray(reference["point"], dtype=float) * 1e-3)
-    _write_mesh_dictionaries(case, box, surfaces)
-    _write_solver(case, request, speed, nu, [*bodies, *others], ground, turbulent)
-
-    foam.run(case, "blockMesh")
-    foam.run(case, "surfaceFeatureExtract")
-    foam.run(case, "snappyHexMesh", "-overwrite")
-    # snappyHexMesh leaves fields of its own beside ours, which the solver has no use for.
-    for left in ("cellLevel", "pointLevel"):
-        extra = os.path.join(case, "0", left)
-        if os.path.exists(extra):
-            os.remove(extra)
-    walls = Walls(case, bodies)
-    if walls.missing:
-        raise support.ToolFailed(
-            "The mesh has nothing of %s: make 'mesh_size' smaller than the thinnest of the object"
-            % ", ".join(names[int(each[4:])] if names else "the object" for each in walls.missing)
-        )
-    log = _solve(case, int(request.get("iterations_around", 1000)))
-
-    times = foam.times(case)
-    iterations = int(times[-1])
-    if "SIMPLE solution converged" in log:
-        # It stands still: what it came to is the answer, and what it went through on the way is no part of it.
-        times = times[-1:]
-    times = [each for each in times if int(each) > iterations - max(int(iterations * TAIL), 1)]
-    pushed, turned, pressures = [], [], []
-    for each in times:
-        pressure, force = walls.load(case, each, nu, turbulent)
-        pressures.append(pressure * density)
-        pushed.append([(force[walls.whose == index] * density).sum(axis=0) for index in range(len(bodies))])
-        turning = np.cross(walls.at - point, force * density)
-        turned.append([turning[walls.whose == index].sum(axis=0) for index in range(len(bodies))])
-    pushed, turned = np.asarray(pushed), np.asarray(turned)
-    pressing = 0.5 * density * speed**2 * float(request["silhouette"]["area"]) * 1e-6
-    total, moved = settled(pushed.sum(axis=1), pressing)
-    if not np.isfinite(total).all() or float(np.linalg.norm(total)) > ABSURD * pressing:
-        raise support.ToolFailed(
-            "The flow grew without end instead of settling: refine the mesh ('mesh_size'), or make the object simpler"
-        )
-    moment = turned.sum(axis=1).mean(axis=0)
-    pressure = np.mean(pressures, axis=0)
+    asked = Case(request)
+    mesh_size, iterations = float(request.get("mesh_size", 0.05)), int(request.get("iterations_around", 1000))
+    findings, coarser = [], None
+    if request.get("mesh_study", True):
+        try:
+            coarser = Answer(asked, case, 2.0 * mesh_size, iterations)
+        except support.ToolFailed as e:
+            findings.append(
+                _trust(
+                    "What another mesh would answer is not known: twice as coarse, it could not be solved: %s"
+                    % str(e).splitlines()[0]
+                )
+            )
+    found = Answer(asked, case, mesh_size, iterations)
+    walls, turn = found.walls, asked.turn
     points, triangles, faces = walls.triangles()
-    hand_over(points @ turn, triangles, pressure[faces])
+    hand_over(points @ turn, triangles, found.pressure[faces])
+
+    def scene(vector):
+        return [float(each) for each in turn.T @ vector]
 
     measured = {
-        "force": [float(each) for each in turn.T @ total],
-        "moment": [float(each) for each in turn.T @ moment],
-        "peak_pressure": float(pressure.max()),
-        "min_pressure": float(pressure.min()),
+        "force": scene(found.force),
+        "moment": scene(found.moment),
+        "peak_pressure": float(found.pressure.max()),
+        "min_pressure": float(found.pressure.min()),
     }
-    if names:
-        measured["bodies"] = {
-            name: {
-                "force": [float(each) for each in turn.T @ pushed[:, index].mean(axis=0)],
-                "moment": [float(each) for each in turn.T @ turned[:, index].mean(axis=0)],
+    if asked.members:
+        measured["bodies"] = {member: {"force": [0.0, 0.0, 0.0], "moment": [0.0, 0.0, 0.0]} for member in asked.members}
+        for index, name in enumerate(found.met):
+            measured["bodies"][asked.names[name]] = {
+                "force": scene(found.pushed[:, index].mean(axis=0)),
+                "moment": scene(found.turned[:, index].mean(axis=0)),
             }
-            for index, name in enumerate(names)
-        }
     quality = {
         "cells": walls.cells,
-        "iterations": iterations,
-        "residual": _residual(log),
-        "blockage": 100.0 * float(blockage),
-        "force_drift": moved,
+        "cell_size": found.box.cell(found.box.level) * 1e3,
+        "iterations": int(found.time),
+        "residual": found.residual,
+        "blockage": 100.0 * float(asked.blockage),
+        "force_drift": found.moved,
+        "force_swing": found.swing,
     }
-    if turbulent:
-        quality["y_plus"] = walls.y_plus(case, times[-1], nu)
-    findings = []
-    limit = float(request.get("settled", 0.05))
-    if moved > limit:
+    if found.wall is not None:
+        quality["y_plus"] = float((found.wall * walls.size).sum() / walls.size.sum())
+        quality["beyond_wall_function"] = 100.0 * found.beyond(asked)
+    findings += found.untrusted(asked)
+    if coarser is not None:
+        scale = max(float(np.linalg.norm(found.force)), NO_FORCE * asked.pressing)
+        change = float(np.linalg.norm(found.force - coarser.force)) / scale
+        quality["mesh_sensitivity"] = 100.0 * change
+        most = float(request.get("mesh_sensitivity", 0.10))
+        if change > most:
+            findings.append(
+                _trust(
+                    "The answer depends on the mesh: a mesh twice as coarse gives a force %.0f %% from this one's, "
+                    "with %.0f %% allowed. Refine it ('mesh_size') until it stops moving" % (100 * change, 100 * most)
+                )
+            )
+    if asked.mach is not None and asked.mach > MACH:
         findings.append(
-            {
-                "severity": "warning",
-                "message": (
-                    "The force did not settle: over the last %d iterations it still moved by %.1f %% of the stream's "
-                    "pressure on the object's shadow, past the %.1f %% allowed. Raise 'iterations_around', or refine "
-                    "the mesh ('mesh_size')." % (max(int(iterations * TAIL), 1), 100.0 * moved, 100.0 * limit)
-                ),
-            }
+            _trust(
+                "The stream goes at %.2f of the speed of sound, and past %.1f a gas is squeezed by what it goes round: "
+                "this solves one that is not" % (asked.mach, MACH)
+            )
         )
-    return {
-        "success": True,
-        "findings": findings,
-        "measurements": measured,
-        "quality": quality,
-        "notes": [
-            "%.4g N along the stream at %.4g m/s, %s, over %d cells and %d iterations"
-            % (total[0], speed, "k-omega SST" if turbulent else "laminar", walls.cells, iterations)
-        ],
-    }
+    notes = [
+        "%.4g N along the stream at %.4g m/s, %s, over %d cells and %s iterations"
+        % (found.force[0], asked.speed, "k-omega SST" if asked.turbulent else "laminar", walls.cells, found.time)
+    ]
+    if asked.survey.hidden:
+        notes.append(
+            "Inside the others, out of the stream and pushed by none of it: %s"
+            % ", ".join(asked.names.get(each, "the object") for each in asked.survey.hidden)
+        )
+    return {"success": True, "findings": findings, "measurements": measured, "quality": quality, "notes": notes}
 
 
 def _residual(log):
-    """The pressure's initial residual at the last iteration."""
-    found = re.findall(r"Solving for p, Initial residual = ([-+\d.eE]+)", log)
-    return float(found[-1]) if found else None
+    """What the pressure's equation was still out by as the last iteration began on it, before any of its correctors."""
+    last = log.rfind("\nTime = ")
+    found = re.search(r"Solving for p, Initial residual = ([-+\d.eE]+)", log[max(last, 0) :])
+    return float(found.group(1)) if found else None
 
 
 def clear(case):
