@@ -29,6 +29,10 @@ model. What a bluff body leaves behind it is not steady, and an averaged solve o
 seldom stops moving: so what is judged is the force, over the last of the
 iterations, and its mean over them is what is answered.
 
+**A wind that is slower near the ground** (the medium's `profile`) comes in by its
+law, with the turbulence that goes with it, over a floor as rough as the law's: see
+`Wind`.
+
 **What says it cannot be trusted** is a finding with no `limit`, which fails a
 scenario whatever its `validation:` says: a force that had not settled, a mesh with
 too few cells across what is thin or narrow, cells at the wall further out than a
@@ -83,6 +87,63 @@ Y_PLUS = (30.0, 300.0)
 IN_LAYER = 0.2
 
 C_MU = 0.09
+# The constants of the law of the wall, as OpenFOAM's wall functions have them.
+KAPPA, E = 0.41, 9.8
+# How many heights a profile is written at, from the ground to the top of the box.
+HEIGHTS = 120
+
+
+class Wind:
+    """A wind that is slower near the ground, as a flow at rest with the ground under it has it.
+
+    By the law of its `profile`: logarithmic, over ground of a roughness length, or a
+    power of the height. The turbulence is what such a wind carries where nothing but
+    the ground makes any (Richards and Hoxey, 1993): `k` the same at every height,
+    u*^2 / sqrt(C_mu), and `omega` u* / (kappa sqrt(C_mu) (z + z0)).
+
+    And the floor is as rough as that, or the wind would change its shape on the way
+    to the object: OpenFOAM's wall function for sand grains is the law ln(z / z0)
+    itself where their size times its constant is E z0. A
+    power law says no roughness, and is given the one whose logarithm has its slope
+    where its speed is stated: z0 = height exp(-1 / exponent).
+    """
+
+    def __init__(self, profile, speed, floor):
+        self.speed, self.floor = speed, floor
+        self.height = float(profile["height"]) * 1e-3
+        self.exponent = float(profile["exponent"]) if "exponent" in profile else None
+        self.rough = (
+            float(profile["roughness"]) * 1e-3
+            if self.exponent is None
+            else self.height * math.exp(-1.0 / self.exponent)
+        )
+        self.friction = KAPPA * speed / math.log((self.height + self.rough) / self.rough)
+        self.k = self.friction**2 / math.sqrt(C_MU)
+
+    def at(self, over):
+        """How fast it goes `over` metres over the ground."""
+        over = max(over, 0.0)
+        if self.exponent is not None:
+            return self.speed * (over / self.height) ** self.exponent
+        return self.friction / KAPPA * math.log((over + self.rough) / self.rough)
+
+    def omega(self, over):
+        return self.friction / (KAPPA * math.sqrt(C_MU) * (max(over, 0.0) + self.rough))
+
+    def heights(self, top):
+        """Heights over the ground to write it at, the closer the nearer to it."""
+        reach = math.log((top + self.rough) / self.rough)
+        return [self.rough * (math.exp(reach * index / (HEIGHTS - 1)) - 1.0) for index in range(HEIGHTS)]
+
+    def inlet(self, top, value):
+        """The inlet's condition: `value` of the height over the ground, up to `top` metres over it."""
+        rows = " ".join("(%.9g %s)" % (over, value(over)) for over in self.heights(top))
+        return "type fixedProfile; profile table (%s); direction (0 0 1); origin %.9g;" % (rows, self.floor)
+
+    @property
+    def grains(self):
+        """The floor's own condition for the eddies' viscosity."""
+        return "type nutkRoughWallFunction; Ks uniform %.9g; Cs uniform 0.5; value uniform 0;" % (2.0 * E * self.rough)
 
 
 def axes_of(direction, up):
@@ -181,12 +242,15 @@ def _solve(case, iterations):
 GREW = "The flow grew without end instead of settling: refine the mesh ('mesh_size'), or make the object simpler"
 
 
-def _write_solver(case, request, speed, nu, walls, floor, turbulent):
+def _write_solver(case, request, speed, nu, walls, floor, turbulent, wind=None, top=None):
     """The dictionaries and the fields of the averaged equations: a stream in, a pressure out, and walls between.
 
     No function object is asked for the forces: Debian's OpenFOAM, which this
     package's image has, stops on any ('error in IOstream "sha1"'). The fields of
     the last iterations are written instead, and `Walls` adds the forces up.
+
+    `wind` is one that is slower near the ground ('Wind'), and `top` how far over it
+    the box goes.
     """
     residual = float(request.get("residual", 1e-6))
     foam.write(case, "system/controlDict", "dictionary", _control(1, 1))
@@ -224,7 +288,7 @@ relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } }
 
     stream = mesh.vector([speed, 0, 0])
     intensity = float(request.get("turbulence_intensity", 0.01))
-    if turbulent and not intensity > 0:
+    if turbulent and wind is None and not intensity > 0:
         raise support.ToolFailed(
             "A stream with no turbulence at all in it has none to model: state a 'turbulence_intensity' over 0, which "
             "for a stream as still as a good wind tunnel's is 0.001"
@@ -232,6 +296,19 @@ relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } }
     k = 1.5 * (intensity * speed) ** 2
     # What the stream carries in: ten times the fluid's own viscosity, as a tunnel's does.
     omega = k / (10.0 * nu)
+    incoming = {"U": "type fixedValue; value uniform %s;" % stream}
+    incoming.update(
+        {"k": "type fixedValue; value uniform %.9g;" % k, "omega": "type fixedValue; value uniform %.9g;" % omega}
+    )
+    if wind is not None:
+        # Begun with everywhere: the wind and its turbulence as they are half way up what stands in it.
+        middle = top / 4.0
+        stream, k, omega = mesh.vector([wind.at(middle), 0, 0]), wind.k, wind.omega(middle)
+        incoming = {
+            "U": wind.inlet(top, lambda over: mesh.vector([wind.at(over), 0, 0])),
+            "k": "type fixedValue; value uniform %.9g;" % wind.k,
+            "omega": wind.inlet(top, lambda over: "%.9g" % wind.omega(over)),
+        }
 
     def field(name, cls, dimensions, inside, patches):
         rows = "\n".join("    %s { %s }" % row for row in patches)
@@ -249,7 +326,7 @@ relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } }
         "p": standing or "type zeroGradient;",
         "k": standing or "type kqRWallFunction; value uniform %.9g;" % k,
         "omega": standing or "type omegaWallFunction; value uniform %.9g;" % omega,
-        "nut": standing or "type nutkWallFunction; value uniform 0;",
+        "nut": standing or (wind.grains if wind is not None else "type nutkWallFunction; value uniform 0;"),
     }
     slip = ("sides", "type slip;")
     field(
@@ -258,7 +335,7 @@ relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } }
         "0 1 -1 0 0 0 0",
         stream,
         [
-            ("inlet", "type fixedValue; value uniform %s;" % stream),
+            ("inlet", incoming["U"]),
             ("outlet", "type inletOutlet; inletValue uniform (0 0 0); value uniform %s;" % stream),
             slip,
             ("floor", under["U"]),
@@ -290,7 +367,7 @@ relaxationFactors { equations { U 0.8; k 0.6; omega 0.6; } }
             dimensions,
             "%.9g" % value,
             [
-                ("inlet", "type fixedValue; value uniform %.9g;" % value),
+                ("inlet", incoming[name]),
                 ("outlet", "type inletOutlet; inletValue uniform %.9g; value uniform %.9g;" % (value, value)),
                 slip,
                 ("floor", under[name]),
@@ -491,6 +568,13 @@ class Case:
         self.length = float(request["reference"]["length"])
         self.point = turn @ (np.asarray(request["reference"]["point"], dtype=float) * 1e-3)
         self.turbulent = self.speed * self.length / self.nu >= LAMINAR_BELOW
+        profile = medium.get("profile")
+        if profile and not self.turbulent:
+            raise support.ToolFailed(
+                "A wind that is slower near the ground is a turbulent one, and this stream is too slow, or the object "
+                "too small, for there to be any turbulence: state a medium with no 'profile'"
+            )
+        self.wind = Wind(profile, self.speed, self.floor) if profile else None
         self.pressing = 0.5 * self.density * self.speed**2 * float(request["silhouette"]["area"]) * 1e-6
         self.shadow = mesh.shadow_of(np.concatenate([*self.bodies.values(), *self.others.values()]))
         self.survey = mesh.Survey(self.bodies, self.others, self.floor)
@@ -528,7 +612,17 @@ class Answer:
             surfaces[name] = "%s.stl" % name
             mesh.write_stl(os.path.join(case, "constant", "triSurface", surfaces[name]), name, triangles)
         mesh.write_dictionaries(case, box, surfaces)
-        _write_solver(case, asked.request, asked.speed, asked.nu, list(surfaces), asked.ground, asked.turbulent)
+        _write_solver(
+            case,
+            asked.request,
+            asked.speed,
+            asked.nu,
+            list(surfaces),
+            asked.ground,
+            asked.turbulent,
+            asked.wind,
+            None if asked.wind is None else box.high[2] - asked.floor,
+        )
         foam.run(case, "blockMesh")
         foam.run(case, "surfaceFeatureExtract")
         foam.run(case, "snappyHexMesh", "-overwrite")
@@ -613,6 +707,14 @@ class Answer:
                     "The mesh is too coarse for the object: %s has %.1f cells across it, and %.3g are the fewest that "
                     "say anything of the flow there. Refine the mesh ('mesh_size'), or let it be refined further "
                     "where the object is thin ('thin_levels')" % (what, cells, across)
+                )
+            )
+        if asked.wind is not None and asked.wind.rough >= 0.5 * self.box.base:
+            findings.append(
+                _trust(
+                    "The ground's roughness length, %.3g mm, is no less than how high the lowest cells on it stand, and "
+                    "no wind of that law blows there: what makes such a ground rough is taller than the object. State a "
+                    "smoother one, and put what stands round the object into the scene" % (asked.wind.rough * 1e3)
                 )
             )
         if self.wall is not None:
@@ -722,6 +824,12 @@ def analyse(request, case, hand_over):
         "%.4g N along the stream at %.4g m/s, %s, over %d cells and %s iterations"
         % (found.force[0], asked.speed, "k-omega SST" if asked.turbulent else "laminar", walls.cells, found.time)
     ]
+    if asked.wind is not None:
+        notes.append(
+            "The wind is slower near the ground: %.4g m/s is %.3g m over it, and it goes at %.4g m/s at the top of the "
+            "object, over ground of a roughness length of %.3g mm"
+            % (asked.speed, asked.wind.height, asked.wind.at(asked.high[2] - asked.floor), asked.wind.rough * 1e3)
+        )
     if asked.survey.hidden:
         notes.append(
             "Inside the others, out of the stream and pushed by none of it: %s"

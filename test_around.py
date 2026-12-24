@@ -312,6 +312,41 @@ def test_a_fluid_with_no_viscosity_is_said(tmp_path):
 # --- Solved ------------------------------------------------------------------
 
 
+GRASS = {"height": 10000.0, "roughness": 50.0}
+
+
+def test_a_wind_that_is_slower_near_the_ground_is_its_law_with_the_turbulence_of_it():
+    wind = around.Wind(GRASS, 28.4, 2.0)
+    assert wind.at(10.0) == pytest.approx(28.4) and wind.at(0.0) == 0.0
+    assert wind.at(3.0) == pytest.approx(28.4 * math.log(61) / math.log(201))
+    # u* = 0.41 V / ln((z + z0) / z0), and k = u*^2 / 0.3.
+    assert wind.friction == pytest.approx(0.41 * 28.4 / math.log(201)) and wind.k == pytest.approx(16.07, abs=0.01)
+    assert wind.omega(0.0) == pytest.approx(wind.friction / (0.41 * 0.3 * 0.05))
+    # Sand grains whose size times its constant is E z0: the wall function is then ln(z / z0).
+    assert "Ks uniform 0.98; Cs uniform 0.5" in wind.grains
+    power = around.Wind({"height": 10000.0, "exponent": 0.2}, 20.0, 0.0)
+    assert power.at(5.0) == pytest.approx(20.0 * 0.5**0.2) and power.at(-1.0) == 0.0
+    # The roughness whose logarithm has the power's slope where its speed is stated: 1 / ln(z / z0) = 0.2.
+    assert 1.0 / math.log(10.0 / power.rough) == pytest.approx(0.2)
+    heights = wind.heights(30.0)
+    assert heights[0] == 0.0 and heights[-1] == pytest.approx(30.0) and heights == sorted(heights)
+    assert heights[1] < 0.01 and "origin 2;" in wind.inlet(30.0, lambda over: "%g" % wind.at(over))
+
+
+def test_a_ground_rougher_than_its_cells_and_a_stream_too_slow_for_a_wind_are_said():
+    cube = box((0, -500, 0), (1000, 500, 1000))
+    request = asked(cube, ground="fixed", speed=28.4)
+    request["world"]["medium"]["profile"] = {"height": 10000.0, "roughness": 300.0}
+    ((message),) = judged(around.Case(request))[0]
+    assert "roughness length, 300 mm, is no less than how high the lowest cells" in message
+    request["world"]["medium"]["profile"]["roughness"] = 100.0
+    assert judged(around.Case(request))[0] == []
+    slow = asked(box((0, -5, 0), (10, 5, 10)), ground="fixed", speed=1.0)
+    slow["world"]["medium"]["profile"] = dict(GRASS)
+    with pytest.raises(support.ToolFailed, match="turbulent one"):
+        around.Case(slow)
+
+
 @pytest.fixture
 def solve(tmp_path):
     try:
@@ -456,3 +491,49 @@ def test_a_case_that_is_kept_has_a_directory_of_its_own(tmp_path, monkeypatch):
     monkeypatch.setenv("PARTCAD_OPENFOAM_CASE", str(tmp_path / "kept"))
     first, second = foam.kept_in("/a/case"), foam.kept_in("/a/case")
     assert first != second and os.path.dirname(first) == os.path.dirname(second) == str(tmp_path / "kept")
+
+
+def test_a_wind_reaches_the_object_as_it_came_in(tmp_path, solve):
+    """In a box with nothing in it, over grass: within 2 % of its law above the lowest cell."""
+    wind, case = around.Wind(GRASS, 28.4, 0.0), str(tmp_path / "empty")
+    os.makedirs(os.path.join(case, "system"))
+    length, width, height, cells = 48.0, 6.0, 18.0, (80, 2, 30)
+    corners = [(0, 0, 0), (length, 0, 0), (length, width, 0), (0, width, 0)]
+    corners += [(x, y, height) for x, y, _z in corners]
+    foam.write(
+        case,
+        "system/blockMeshDict",
+        "dictionary",
+        "vertices (%s);\nblocks (hex (0 1 2 3 4 5 6 7) (%d %d %d) simpleGrading (1 1 1));\n"
+        "boundary (inlet { type patch; faces ((0 4 7 3)); } outlet { type patch; faces ((1 2 6 5)); }\n"
+        "floor { type wall; faces ((0 3 2 1)); } sides { type patch; faces ((0 1 5 4) (3 7 6 2) (4 5 6 7)); });\n"
+        % (" ".join(mesh.vector(each) for each in corners), *cells),
+    )
+    around._write_solver(case, {}, 28.4, 1.48e-5, ["none"], "fixed", True, wind, height)
+    foam.write(case, "system/controlDict", "dictionary", around._control(600, 600))
+    foam.write(case, "system/fvSchemes", "dictionary", around.SCHEMES % "linearUpwind grad(U)")
+    foam.run(case, "blockMesh")
+    foam.run(case, "simpleFoam")
+    (last,) = [each for each in os.listdir(case) if each.isdigit() and each != "0"]
+    with open(os.path.join(case, last, "U")) as f:
+        text = f.read()
+    start = text.index("(", text.index("internalField"))
+    values = text[start + 1 : text.index("\n)\n", start)].replace("(", " ").replace(")", " ").split()
+    speed = np.asarray(values, dtype=float).reshape(cells[2], cells[1], cells[0], 3)[:, 1, cells[0] // 3, 0]
+    over = (np.arange(cells[2]) + 0.5) * height / cells[2]
+    for z, found in list(zip(over, speed))[1:18]:
+        assert found == pytest.approx(wind.at(z), rel=0.02), (z, found)
+
+
+def test_what_stands_low_in_a_wind_is_pushed_less(solve):
+    """By about its pressure where the object is, which is what a screening takes it for."""
+    cube = box((0, -500, 0), (1000, 500, 1000))
+    request = asked(cube, ground="fixed", speed=28.4)
+    level, _surface = solve(request)
+    request["world"]["medium"]["profile"] = dict(GRASS)
+    slower, _surface = solve(request)
+    wind = around.Wind(GRASS, 28.4, 0.0)
+    part = np.mean([(wind.at(z) / 28.4) ** 2 for z in np.linspace(0.0, 1.0, 101)])
+    found = slower["measurements"]["force"][0] / level["measurements"]["force"][0]
+    assert 0.6 * part < found < 1.7 * part, (found, part)
+    assert "it goes at 16.3 m/s at the top of the object" in " ".join(slower["notes"])

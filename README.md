@@ -151,7 +151,7 @@ assemblies:
       gale:
         implementation: //pub/feature/cae/openfoam:cfd
         domain: around
-        scene: //pub/feature/cae/world:ground-air
+        scene: //builtin/scene:ground-air
         stream: {speed: 20 m/s, yaw: [0, 45, 90]}
         ground: fixed
         validation: min(tipping_margin) >= 1.5
@@ -191,11 +191,48 @@ is a corner that holds the stream and not one that lets it go.
 
 ### What is not in the stream
 
-**It comes in at one speed at every height, and as smooth as a tunnel's** (`turbulence_intensity: 0.01`). There is no
-profile of an atmosphere to ask for: no slower wind near the ground, no gusts, whatever a scenario calls its stream. The
-ground under it has the world's own coarse cells until the object is near, so no boundary layer grows on it either. To
-what stands on it, it is nearly a mirror: a cube on the ground is pushed like the half of a prism twice as tall, at the
-stream's full speed down to its foot. A tunnel's floor, or a field, has slower air there.
+**Unless the scene says otherwise, it comes in at one speed at every height, and as smooth as a tunnel's**
+(`turbulence_intensity: 0.01`). The ground under it has the world's own coarse cells until the object is near, so no
+boundary layer grows on it. To what stands on it, it is nearly a mirror: a cube on the ground is pushed like the half of a
+prism twice as tall, at the stream's full speed down to its foot. A tunnel's floor, or a field, has slower air there.
+
+**Gusts are not in it**, whatever a scenario calls its stream.
+
+### A wind that is slower near the ground
+
+A scene whose medium has a `profile` says by which law it is: over a roughness length, or by a power of the height (see
+"A wind is slower near the ground" in PartCAD's chapter on scenes). It comes in by that law, with the turbulence that such
+a wind has where nothing but the ground makes any: `k = u*^2 / sqrt(0.09)` at every height and `omega = u* / (0.41
+sqrt(0.09) (z + z0))` [6], in place of `turbulence_intensity`. The floor is as rough as the law's, or the wind would change
+its shape on the way: `nutkRoughWallFunction`, which is the law `ln(z / z0)` itself where the size of its sand grains times
+its constant is `9.8 z0`. (The grains are its formula's and no thing on the ground; what goes wrong where the two are taken
+for each other is [7].) A power law says no roughness and is given the one whose logarithm has its slope at `height`,
+`z0 = height exp(-1 / exponent)`.
+
+How much of it is left where the object is, in a box with nothing in it, 48 m long and 18 m high on cells of 0.6 m, at
+28.4 m/s 10 m over the ground, 16 m from where it comes in:
+
+| Ground | Height | By the law | There | Its `k`, by the law and there |
+| --- | --- | --- | --- | --- |
+| roughness 50 mm | 0.3 m | 10.42 m/s | 9.77 m/s | 16.1, 16.9 m²/s² |
+| | 1.5 m | 18.39 | 18.50 | 16.5 |
+| | 5.1 m | 24.82 | 24.96 | 16.1 |
+| | 9.9 m | 28.35 | 28.48 | 16.0 |
+| exponent 0.154 | 0.3 m | 16.55 | 14.28 | 10.7, 12.6 |
+| | 1.5 m | 21.20 | 21.36 | 9.5 |
+| | 5.1 m | 25.60 | 25.82 | 10.3 |
+| | 9.9 m | 28.36 | 28.52 | 10.7 |
+
+So over the lowest cell it is within 1.5 % of what was asked for. Over ground of 300 mm the same cells stand no higher than
+the roughness length, and the lowest of them has no wind in it at all: that is a finding, and an object there wants the
+hedges and the houses that make such a ground rough in its scene. It is the mean wind of a level country, with no gusts in
+it: EN 1991-1-4 takes a structure lower than its `z_min`, which is 2 m over grass, at the wind of that height, and the
+turbulence besides.
+
+On an object: a cube of a metre standing on that ground of 50 mm, in 28.4 m/s 10 m over it, on 46,132 cells of 50 mm. In
+the even wind it is pushed with 636 N, and in the slower one with 130 N, 0.20 of it, where the mean of the wind's pressure
+over the cube's height is 0.19 of the even one's. Neither answer is one to use: both runs say that their cells are too thick
+at the wall, and the even one that its force had not settled. It is the share that was looked at.
 
 ### What says an answer cannot be trusted
 
@@ -207,6 +244,7 @@ A finding, with no `limit`: it fails the scenario whatever its `validation:` say
 | the equations are not solved | the pressure's residual is over `settled_residual` |
 | the mesh is too coarse for the object | fewer than `cells_across` cells across its thinnest member or its narrowest gap |
 | the mesh is too coarse at the wall | on more than `wall_share` of the surface the first cell is past where a wall function is one: 300 wall units, or a fifth of a boundary layer |
+| the ground is rougher than its cells | a `profile` whose roughness length is no less than how high the lowest cells on the ground stand |
 | the answer is the mesh's | a mesh twice as coarse gives a force more than `mesh_sensitivity` away |
 | the fluid is squeezed | a gas past 0.3 of the speed of sound in it |
 
@@ -250,6 +288,10 @@ is ESDU 71016's: read off the plot.
 as COMSOL's *Airflow over an Ahmed Body* tabulates it: 0.285, on stilts, which there are none of here.
 [5] W. Meile et al., as N. Ashton et al. tabulate it in *AhmedML*, arXiv 2407.20801, table 1: 0.299, and a lift
 coefficient of 0.345, where the finest mesh here gives 0.26.
+[6] P. J. Richards, R. P. Hoxey, *Appropriate boundary conditions for computational wind engineering models using the k-ε
+turbulence model*, Computational Wind Engineering 1, 1993, 145-153, with `omega` for its `epsilon`: `epsilon / (0.09 k)`.
+[7] B. Blocken, T. Stathopoulos, J. Carmeliet, *CFD simulation of the atmospheric boundary layer: wall function problems*,
+Atmospheric Environment 41, 2007, 238-252.
 
 What that shows, and what it does not:
 
