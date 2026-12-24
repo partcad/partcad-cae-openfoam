@@ -141,7 +141,7 @@ conda-forge OpenFOAM v2412 (14,704 cells).
 ## Around an object
 
 A scenario with `domain: around` asks what a stream does to an object in it: a wind on a chair, a car on a road.
-It is asked of a part or of an assembly, by a PartCAD from 0.10.135 on, which puts the object where it stands in its
+It is asked of a part or of an assembly, by the first PartCAD released after 0.10.136, which puts the object where it stands in its
 scene and hands over the stream, the ground and the object's shadow:
 
 ```yaml
@@ -318,6 +318,13 @@ found by its `etc/bashrc`, in this order:
 
 The daemon is what runs the analysis, so a variable set in your shell reaches it only when the daemon is
 started from that shell: `pc daemon stop` first.
+
+**Which PartCAD.** Any that runs an analysis at all, for a flow through a part: the package states no floor,
+and an older PartCAD passes over the names under `reads:` and the parameters it has no use for. Run on 2026-12-24
+with PartCAD 0.10.107, the release PyPI had, on the pipe of its own `examples/feature_cae`: 1.557e-6 m^3/s over
+13,883 cells, with nothing said of the package. A flow around an object needs the first release after 0.10.136, which
+is the first that has a scenario to state one with; one before it refuses the scenario's `domain:` as a key it does
+not take, and asks this package nothing.
 
 **Which OpenFOAM.** The OpenCFD lineage (openfoam.com, `v2412` and the like) -- the one Debian,
 conda-forge and the `opencfd/*` images ship. The openfoam.org lineage replaced `simpleFoam` with
