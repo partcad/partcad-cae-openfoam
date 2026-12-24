@@ -113,11 +113,17 @@ class Wind:
     itself where their size times its constant is E z0. A
     power law says no roughness, and is given the one whose logarithm has its slope
     where its speed is stated: z0 = height exp(-1 / exponent).
+
+    Under its `minimum` height it is no slower than there, which is a code's wind for
+    what is low and none that a ground makes. So the floor under it is a smooth one: on a
+    rough one the wind had lost half of its speed at the ground by the time it was at
+    the object, and on this it is there within a tenth, and over it rather than under.
     """
 
     def __init__(self, profile, speed, floor):
         self.speed, self.floor = speed, floor
         self.height = float(profile["height"]) * 1e-3
+        self.least = float(profile.get("minimum") or 0.0) * 1e-3
         self.exponent = float(profile["exponent"]) if "exponent" in profile else None
         self.rough = (
             float(profile["roughness"]) * 1e-3
@@ -129,13 +135,13 @@ class Wind:
 
     def at(self, over):
         """How fast it goes `over` metres over the ground."""
-        over = max(over, 0.0)
+        over = max(over, self.least, 0.0)
         if self.exponent is not None:
             return self.speed * (over / self.height) ** self.exponent
         return self.friction / KAPPA * math.log((over + self.rough) / self.rough)
 
     def omega(self, over):
-        return self.friction / (KAPPA * math.sqrt(C_MU) * (max(over, 0.0) + self.rough))
+        return self.friction / (KAPPA * math.sqrt(C_MU) * (max(over, self.least, 0.0) + self.rough))
 
     def heights(self, top):
         """Heights over the ground to write it at, the closer the nearer to it."""
@@ -150,6 +156,8 @@ class Wind:
     @property
     def grains(self):
         """The floor's own condition for the eddies' viscosity."""
+        if self.least > 0:
+            return "type nutkWallFunction; value uniform 0;"
         return "type nutkRoughWallFunction; Ks uniform %.9g; Cs uniform 0.5; value uniform 0;" % (2.0 * E * self.rough)
 
 
@@ -799,7 +807,7 @@ class Answer:
                     "where the object is thin ('thin_levels')" % (what, cells, across)
                 )
             )
-        if asked.wind is not None and asked.wind.rough >= 0.5 * self.box.base:
+        if asked.wind is not None and not asked.wind.least and asked.wind.rough >= 0.5 * self.box.base:
             findings.append(
                 _trust(
                     "The ground's roughness length, %.3g mm, is no less than how high the lowest cells on it stand, and "
@@ -941,8 +949,18 @@ def analyse(request, case, hand_over):
     if asked.wind is not None:
         notes.append(
             "The wind is slower near the ground: %.4g m/s is %.3g m over it, and it goes at %.4g m/s at the top of the "
-            "object, over ground of a roughness length of %.3g mm"
-            % (asked.speed, asked.wind.height, asked.wind.at(asked.high[2] - asked.floor), asked.wind.rough * 1e3)
+            "object, over ground of a roughness length of %.3g mm%s"
+            % (
+                asked.speed,
+                asked.wind.height,
+                asked.wind.at(asked.high[2] - asked.floor),
+                asked.wind.rough * 1e3,
+                (
+                    ", and no slower than its %.4g m/s at %.3g m" % (asked.wind.at(0.0), asked.wind.least)
+                    if asked.wind.least
+                    else ""
+                ),
+            )
         )
     if asked.survey.hidden:
         notes.append(

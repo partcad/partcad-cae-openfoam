@@ -236,7 +236,19 @@ hedges and the houses that make such a ground rough in its scene. It is the mean
 it: EN 1991-1-4 takes a structure lower than its `z_min`, which is 2 m over grass, at the wind of that height, and the
 turbulence besides.
 
-On an object: a cube of a metre standing on that ground of 50 mm, in 28.4 m/s 10 m over it, on 46,132 cells of 50 mm. In
+**Under the profile's `minimum` it is no slower than there** - 2 m over grass, which is EN 1991-1-4's `z_min`, unless the scene
+says otherwise. That is a code's wind for what is low, and none that a ground makes: on the rough floor it had lost half of its speed
+in the lowest cell by the time it was at the object. So the floor under such a wind is a smooth one. In the same box, 16 m
+from where it comes in, over what was asked for:
+
+| Height | 0.3 m | 0.9 | 1.5 | 2.1 | 2.7 | 3.9 | 5.1 | 9.9 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| on the rough floor | 0.51 | 0.89 | 1.04 | 1.10 | 1.07 | 1.04 | 1.03 | 1.01 |
+| on a smooth one, which is what is done | 0.96 | 1.01 | 1.05 | 1.07 | 1.04 | 1.01 | 1.00 | 1.00 |
+
+So it is a few percent more than asked for about the height it is held under, and 4 % less in the cell on the ground.
+
+On an object, with `minimum: 0`: a cube of a metre standing on that ground of 50 mm, in 28.4 m/s 10 m over it, on 46,132 cells of 50 mm. In
 the even wind it is pushed with 636 N, and in the slower one with 130 N, 0.20 of it, where the mean of the wind's pressure
 over the cube's height is 0.19 of the even one's. Neither answer is one to use: both runs say that their cells are too thick
 at the wall, and the even one that its force had not settled. It is the share that was looked at.

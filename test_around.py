@@ -347,6 +347,16 @@ def test_a_wind_that_is_slower_near_the_ground_is_its_law_with_the_turbulence_of
     assert heights[1] < 0.01 and "origin 2;" in wind.inlet(30.0, lambda over: "%g" % wind.at(over))
 
 
+def test_a_wind_is_no_slower_than_at_its_least_height():
+    wind, bare = around.Wind({**GRASS, "minimum": 2000.0}, 28.4, 0.0), around.Wind(GRASS, 28.4, 0.0)
+    assert wind.at(0.0) == wind.at(1.0) == wind.at(2.0) == pytest.approx(bare.at(2.0)) and wind.at(2.0) > 1.2 * bare.at(
+        1.0
+    )
+    assert wind.at(5.0) == bare.at(5.0) and wind.omega(1.0) == bare.omega(2.0) and wind.k == bare.k
+    # Over a floor that does not slow it down again.
+    assert "nutkWallFunction" in wind.grains and "nutkRoughWallFunction" in bare.grains
+
+
 def test_a_ground_rougher_than_its_cells_and_a_stream_too_slow_for_a_wind_are_said():
     cube = box((0, -500, 0), (1000, 500, 1000))
     request = asked(cube, ground="fixed", speed=28.4)
@@ -507,9 +517,13 @@ def test_a_case_that_is_kept_has_a_directory_of_its_own(tmp_path, monkeypatch):
     assert first != second and os.path.dirname(first) == os.path.dirname(second) == str(tmp_path / "kept")
 
 
-def test_a_wind_reaches_the_object_as_it_came_in(tmp_path, solve):
-    """In a box with nothing in it, over grass: within 2 % of its law above the lowest cell."""
-    wind, case = around.Wind(GRASS, 28.4, 0.0), str(tmp_path / "empty")
+@pytest.mark.parametrize("least", [0.0, 2000.0])
+def test_a_wind_reaches_the_object_as_it_came_in(tmp_path, solve, least):
+    """In a box with nothing in it, over grass: within 2 % of its law above the lowest cell.
+
+    One that is held under 2 m has no law there that a ground keeps: within a tenth, and over it but for the lowest cell.
+    """
+    wind, case = around.Wind({**GRASS, "minimum": least}, 28.4, 0.0), str(tmp_path / "empty")
     os.makedirs(os.path.join(case, "system"))
     length, width, height, cells = 48.0, 6.0, 18.0, (80, 2, 30)
     corners = [(0, 0, 0), (length, 0, 0), (length, width, 0), (0, width, 0)]
@@ -536,7 +550,12 @@ def test_a_wind_reaches_the_object_as_it_came_in(tmp_path, solve):
     speed = np.asarray(values, dtype=float).reshape(cells[2], cells[1], cells[0], 3)[:, 1, cells[0] // 3, 0]
     over = (np.arange(cells[2]) + 0.5) * height / cells[2]
     for z, found in list(zip(over, speed))[1:18]:
-        assert found == pytest.approx(wind.at(z), rel=0.02), (z, found)
+        if not least or z > 5.0:
+            assert found == pytest.approx(wind.at(z), rel=0.02), (z, found)
+        else:
+            assert 1.0 <= found / wind.at(z) < 1.1, (z, found)
+    if least:
+        assert speed[0] == pytest.approx(wind.at(over[0]), rel=0.06)
 
 
 def test_what_stands_low_in_a_wind_is_pushed_less(solve):
