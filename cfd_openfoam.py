@@ -3,7 +3,11 @@
 #
 # Licensed under Apache License, Version 2.0.
 #
-"""`pc cae cfd`, by OpenFOAM: steady, laminar, incompressible flow through one part.
+"""`pc cae cfd`, by OpenFOAM: steady, incompressible flow through one part, or around an object.
+
+A scenario with `domain: around` is a stream past an object, and is
+`around_openfoam`'s. Everything below is of the other question, a flow through:
+steady and laminar.
 
 The part is read as the **fluid volume** -- the space the fluid is in, not the
 wall around it: a duct is analysed by declaring its bore as a part.
@@ -54,6 +58,7 @@ import tempfile
 # `runpy.run_path()` leaves the script's directory off `sys.path`, so the
 # sibling module below is not importable without saying where it is.
 sys.path.append(os.path.dirname(__file__))
+import around_openfoam  # noqa: E402
 import openfoam_common as foam  # noqa: E402
 from openfoam_common import support  # noqa: E402
 
@@ -70,6 +75,12 @@ TURBULENT_REYNOLDS = 2300.0
 
 def process(path, request):
     try:
+        if request.get("stream") is not None:
+            with tempfile.TemporaryDirectory() as case:
+                case = os.environ.get("PARTCAD_OPENFOAM_CASE") or case
+                return around_openfoam.analyse(
+                    request, case, lambda *surface: _hand_over(path, request, *surface, location="face")
+                )
         return _analyse(path, request)
     except (support.ToolMissing, support.ToolFailed) as e:
         return support.failed(e)
@@ -158,7 +169,7 @@ def _analyse(path, request):
             pressure_drop = (upstream - downstream) * density
 
         vertices, triangles, values = foam.boundary_surface(case, pressure)
-        support.write_glb(path, vertices, triangles, values)
+        _hand_over(path, request, vertices, triangles, values)
 
     # The outlets' area as PartCAD measured it on the part, which PartCAD's
     # other flow implementations divide by too: the mesh's patches are the same
@@ -198,6 +209,28 @@ def _analyse(path, request):
             )
         ],
     }
+
+
+def _hand_over(path, request, points, triangles, pressure, location="point"):
+    """The surface and the pressure on it: as values where PartCAD made a record, and else as a coloured model.
+
+    Points in metres, and the pressure in Pa, of each point or of each triangle.
+    """
+    kept = getattr(support, "Record", lambda _request: None)(request)
+    if kept:
+        points = [[float(each) for each in point] for point in points]
+        result = kept.result(points, [[int(k) for k in triangle] for triangle in triangles])
+        values = [float(each) for each in pressure]
+        result.field("pressure", values, unit="Pa", location=location, quantity="pressure")
+        result.default("pressure")
+        kept.write()
+        return
+    if location == "face":
+        # A model has a colour a point: each triangle with points of its own.
+        points = [points[k] for triangle in triangles for k in triangle]
+        pressure = [value for value in pressure for _ in range(3)]
+        triangles = [(k, k + 1, k + 2) for k in range(0, len(points), 3)]
+    support.write_glb(path, points, triangles, pressure)
 
 
 def _measurements(flow, peak_speed, pressure_drop, outlet_area, density, viscosity):

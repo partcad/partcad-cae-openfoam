@@ -1,7 +1,8 @@
 # partcad-cae-openfoam
 
-Steady, laminar, incompressible flow analysis for [PartCAD](https://github.com/partcad/partcad), by
-[OpenFOAM](https://www.openfoam.com/). It implements `pc cae cfd`.
+Steady, incompressible flow analysis for [PartCAD](https://github.com/partcad/partcad), by
+[OpenFOAM](https://www.openfoam.com/). It implements `pc cae cfd`: a flow through a part, laminar, and a flow
+[around an object](#around-an-object), averaged over its turbulence.
 
 ```shell
 pc cae cfd :pipe
@@ -137,6 +138,90 @@ reported either way.
 The same numbers from the image (Debian's OpenFOAM v1912, 14,643 cells, 19 s) and from a workstation's
 conda-forge OpenFOAM v2412 (14,704 cells).
 
+## Around an object
+
+A scenario with `domain: around` asks what a stream does to an object in it: a wind on a chair, a car on a road.
+It is asked of a part or of an assembly, by a PartCAD from 0.10.135 on, which puts the object where it stands in its
+scene and hands over the stream, the ground and the object's shadow:
+
+```yaml
+assemblies:
+  chair:
+    cfd:
+      gale:
+        implementation: //pub/feature/cae/openfoam:cfd
+        domain: around
+        scene: //pub/feature/cae/world:ground-air
+        stream: {speed: 20 m/s, yaw: [0, 45, 90]}
+        ground: fixed
+        validation: min(tipping_margin) >= 1.5
+```
+
+It answers with `force` and `moment`, in the scene's frame, and for an assembly with each member's (`bodies`); with
+`peak_pressure` and `min_pressure`; and with the pressure on the surface, which PartCAD colours. PartCAD works out the
+rest: the coefficients, whether the object tips or slides, and at what speed.
+
+It reads a sweep of the stream (`sweep`), a ground that moves with it (`ground.moving`) and whatever else stands in the
+scene (`surroundings`), which is a wall of the flow and is not measured. It does not read a disk pushing the fluid nor a
+free surface, and PartCAD refuses it a scenario that has either. A stream with a `pitch` over a ground would go into it,
+and is refused here.
+
+### How it is solved
+
+1. The object is turned so that the stream is along X, and written as triangles, a body for each member. A stream from
+   another side is the same case with the object turned.
+2. `blockMesh` fills a box of the world: five of the object's lengths ahead of it, to its sides and over it, ten behind
+   it. `snappyHexMesh` cuts the object out, with cells of `mesh_size` of its length on it, twice that in its wake, and
+   its edges kept sharp. An object that fills more than 5 % of the box is refused.
+3. `simpleFoam` solves the averaged equations, with k-omega SST and wall functions; laminar where the Reynolds number
+   over the reference length is under 2000. The first fifth of the iterations is first order, since a solve begun at
+   full accuracy can grow without end.
+4. The force is the pressure and the friction on the object's own faces, added up here from the fields. No function
+   object is used: Debian's OpenFOAM, which the image has, stops on any with `error in IOstream "sha1"`.
+5. What a bluff body leaves behind it seldom stands still. A solve that settles answers with where it settled, and any
+   other with the mean over the second half of its iterations. Where that mean still moves, by more than `settled` of
+   the stream's pressure on the object's shadow, is a **finding**, which fails the scenario whatever its `validation:`
+   says.
+
+`quality` says how good it is: `cells`, `iterations`, `residual`, `blockage`, `y_plus`, and `force_drift`, how far the
+mean still moved.
+
+### Measured
+
+Air at 10 m/s round a cube and a plate of one metre, and at 40 m/s round the Ahmed body, on Debian's v1912. The Reynolds
+numbers are 0.7 million and 2.8 million.
+
+| | `mesh_size` | Cells | Solver | `cd` | Published |
+| --- | --- | --- | --- | --- | --- |
+| A cube in free air | 0.05 | 62,000 | 143 s | 1.04 | 1.05 [1] |
+| | 0.035 | 86,000 | 259 s | 1.06, did not settle (11 %) | |
+| A cube on the ground | 0.05 | 39,000 | 92 s | 1.20 | 1.05 [1] |
+| | 0.035 | 63,000 | 179 s | 1.28 | |
+| The same, an edge to the stream | 0.05 | 31,000 | 63 s | 0.92 | 0.80 [1] |
+| | 0.035 | 47,000 | 147 s | 0.83, did not settle (5.1 %) | |
+| A square plate, 50 mm thick | 0.05 | 50,000 | 66 s | 1.22 | 1.17 [1] |
+| | 0.035 | 67,000 | 163 s | 1.22 | |
+| The Ahmed body, 25° slant | 0.025 | 67,000 | 30 s | 0.41 | 0.285 [2], 0.299 [3] |
+| | 0.015 | 243,000 | 154 s | 0.316 | |
+| | 0.010 | 743,000 | 1,609 s | 0.280 | |
+
+The solver's time is on one core, and is not all there is: the 243,000 cells took 363 s with their mesh and the reading of
+the answer. The last row was stopped by hand at iteration 632, short of the residual the others stopped at, its drag
+unmoved to the third figure since iteration 290.
+
+[1] S. F. Hoerner, *Fluid-Dynamic Drag*, 1965, page 3-17, figure 32. The cubes were tested on a wind tunnel's floor, in
+whatever boundary layer it had; the ground here is one the stream comes to at full speed.
+[2] S. R. Ahmed, G. Ramm, G. Faltin, *Some Salient Features of the Time-Averaged Ground Vehicle Wake*, SAE 840300, 1984,
+as COMSOL's *Airflow over an Ahmed Body* tabulates it: 0.285, on stilts, which there are none of here.
+[3] W. Meile et al., as N. Ashton et al. tabulate it in *AhmedML*, arXiv 2407.20801, table 1: 0.299, and a lift
+coefficient of 0.345.
+
+So: within a few percent for a cube and a plate in free air, a seventh to a fifth over for a cube on the ground, and close
+for the Ahmed body on a fine mesh and far out on a coarse one. Something with a rounded nose and a tapered tail asks for a
+finer mesh than something the stream lets go of at its corners. Halve `mesh_size` before believing a number, and take a
+margin. An averaged solve says nothing of gusts,
+nor of the frequency a wake sheds at.
+
 ## Parameters
 
 Set in a `cae: cfd:` section of the package that uses this one, or of the part:
@@ -152,6 +237,16 @@ Set in a `cae: cfd:` section of the package that uses this one, or of the part:
 | `feature_angle` | 70 | degrees past which an edge stays sharp in the dual |
 | `max_velocity` | 50 | m/s; a faster flow is a finding |
 | `min_flow_rate` | unset | m^3/s; a smaller flow is a finding |
+
+Of a flow around an object, whose fluid is its scene's:
+
+| parameter | default | meaning |
+| --- | --- | --- |
+| `mesh_size` | 0.05 | how big a cell is at the object, as a fraction of the object's largest dimension |
+| `iterations_around` | 1000 | iterations it is solved for, unless it settles first |
+| `residual` | 1e-6 | initial residual below which it has |
+| `settled` | 0.05 | how far the mean force may still move, over the stream's pressure on the object's shadow |
+| `turbulence_intensity` | 0.01 | the gusts too small to see that the stream comes in with, over its speed |
 
 ## What it needs
 
@@ -200,6 +295,10 @@ their names and units (and left out when there is nothing to say), every thresho
 everywhere. Where OpenFOAM, gmsh and build123d are all present, the example pipe is solved and its
 measurements compared with Hagen-Poiseuille, and solved again with too few iterations to settle, which has
 to be a finding with no `limit`; elsewhere those two are skipped.
+
+`test_around.py` is the same for a flow around an object. Where OpenFOAM is, it solves nine coarse ones in a minute, and
+holds them to what is true of any mesh: that the force is the one on the surface that is drawn, that a stream from
+another side is the same flow turned, that the members' forces add up, that what stands behind a wall is sheltered.
 
 To keep a case for inspection, set `PARTCAD_OPENFOAM_CASE` to an empty directory before the daemon
 starts: the analysis writes its case there instead of into a temporary directory.

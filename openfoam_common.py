@@ -169,7 +169,8 @@ def run(case, application, *arguments, log=None):
             [application, *arguments, "-case", case],
             stdout=f,
             stderr=subprocess.STDOUT,
-            env=env,
+            # OpenFOAM asks the shell where it is, and doubts it when the two differ.
+            env=dict(env, PWD=os.path.realpath(case)),
             cwd=case,
         )
     text = open(log, errors="replace").read()
@@ -441,3 +442,77 @@ def boundary_surface(case, per_cell, patches=None):
             for k in range(1, len(face) - 1):
                 triangles.append((base, base + k, base + k + 1))
     return vertices, triangles, values
+
+
+# --------------------------------------------------------------------------- #
+# Reading a large mesh, over NumPy                                            #
+# --------------------------------------------------------------------------- #
+
+
+def _numbers_of(body, kind=float):
+    """Every number of a list's body, brackets and all, as one flat array."""
+    import numpy as np
+
+    return np.array(body.replace("(", " ").replace(")", " ").split(), dtype=kind)
+
+
+def _first_list(text, start=0):
+    """'_list_after()' for a list that is the last thing in its file, whose end is not looked for by character."""
+    match = re.compile(r"(\d+)\s*\(").search(text, start)
+    if not match:
+        raise support.ToolFailed("OpenFOAM wrote a list this cannot read")
+    return int(match.group(1)), text[match.end() : text.rindex(")")]
+
+
+def read_numbers(path, width):
+    """A file holding one list of vectors, as an array of 'width' numbers each."""
+    count, body = _first_list(_content(path))
+    return _numbers_of(body).reshape(-1, width)[:count]
+
+
+def read_labels(path):
+    """A file holding one list of indices."""
+    count, body = _first_list(_content(path))
+    return _numbers_of(body, int)[:count]
+
+
+def read_faces_flat(case):
+    """Every face of the mesh, end to end: (how many corners each has, their point indices)."""
+    import numpy as np
+
+    path = os.path.join(case, "constant", "polyMesh", "faces")
+    if _class_of(path) == "faceCompactList":
+        faces = read_faces(case)
+        return np.asarray([len(face) for face in faces]), np.concatenate([np.asarray(face) for face in faces])
+    count, body = _first_list(_content(path))
+    sizes, corners = [], []
+    for size, labels in re.findall(r"(\d+)\s*\(([^)]*)\)", body):
+        sizes.append(int(size))
+        corners.extend(labels.split())
+    return np.asarray(sizes[:count]), np.asarray(corners, dtype=int)
+
+
+def read_field(case, time, name, count):
+    """A field's value in every cell at 'time', as an array."""
+    import numpy as np
+
+    path = os.path.join(case, time, name)
+    text = _content(path)
+    width = 3 if _class_of(path) == "volVectorField" else 1
+    uniform = re.search(r"internalField\s+uniform\s+(\([^)]*\)|%s)\s*;" % _NUMBER, text)
+    if uniform:
+        values = np.tile(_numbers_of(uniform.group(1)), (count, 1))
+    else:
+        start = re.search(r"internalField\s+nonuniform\s+List<\w+>\s*(\d+)\s*\(", text)
+        if start is None:
+            raise support.ToolFailed("OpenFOAM wrote a '%s' this cannot read" % name)
+        values = _numbers_of(text[start.end() : text.index(";", start.end())])[: count * width].reshape(-1, width)
+    return values if width == 3 else values[:, 0]
+
+
+def times(case):
+    """The times the case has fields of, but for what it started with, in order."""
+    found = [each for each in os.listdir(case) if re.fullmatch(r"\d+(\.\d+)?", each) and float(each) > 0]
+    if not found:
+        raise support.ToolFailed("OpenFOAM wrote no result")
+    return sorted(found, key=float)
