@@ -588,11 +588,22 @@ def under_a_rotor(speed, on=None):
     return request
 
 
-def test_a_rotor_in_a_hover_draws_through_itself_what_its_momentum_says(solve):
-    answer, _surface = solve(under_a_rotor(0.0))
+def test_a_rotor_in_a_hover_draws_through_itself_what_its_momentum_says(solve, monkeypatch):
+    pushed = []
+    drive = around.Walls.driven
+
+    def looked_at(walls, case, time, disk, cells):
+        pushed.append(foam.read_labels(os.path.join(case, "constant", "polyMesh", "cellLevel"))[cells])
+        return drive(walls, case, time, disk, cells)
+
+    monkeypatch.setattr(around.Walls, "driven", looked_at)
+    request = under_a_rotor(0.0)
+    answer, _surface = solve(request)
+    # No cell of it is twice as big as it is to be: the push would be twice as deep there, and with twice the force.
+    assert pushed[0].min() >= around.Case(request).box(0.5).swept[0]
     found = answer["measurements"]
-    assert found["induced_speed"] == pytest.approx(HOVER, rel=0.03)
-    assert found["ideal_power"] == pytest.approx(THRUST * HOVER, rel=0.03)
+    assert found["induced_speed"] == pytest.approx(HOVER, rel=0.02)
+    assert found["ideal_power"] == pytest.approx(THRUST * HOVER, rel=0.02)
     assert found["disk_loading"] == pytest.approx(THRUST / (SWEPT * 1e-6))
     # What it leaves pushes down on what is under it, and by a part of the thrust; none of that is the thrust itself.
     assert -0.1 * THRUST < found["force"][2] < -0.02 * THRUST
@@ -601,12 +612,21 @@ def test_a_rotor_in_a_hover_draws_through_itself_what_its_momentum_says(solve):
     assert answer["findings"] == []
 
 
+def test_what_stands_close_under_a_rotor_does_not_change_how_fast_the_rest_goes(solve):
+    """It has the smallest cells there are, where the fluid is slowest: they are not most of what a rotor drives."""
+    request = under_a_rotor(0.0)
+    # A bar 5 mm thick, 6 mm under the rotor: its cells reach into what the rotor pushes.
+    request.update(wrapped=box((-100, -12, -11), (100, 12, -6)), cells_across=3, thin_levels=3)
+    answer, _surface = solve(request)
+    assert answer["measurements"]["induced_speed"] == pytest.approx(HOVER, rel=0.02)
+
+
 def test_a_rotor_going_forward_moves_more_air_and_less_fast(solve):
     speed = 2.0 * HOVER
     answer, _surface = solve(under_a_rotor(speed))
     # Glauert's: v sqrt(V^2 + v^2) = the hover's squared, for a stream across it.
     induced = HOVER * math.sqrt(math.sqrt(4.0 + 1.0) - 2.0)
-    assert answer["measurements"]["induced_speed"] == pytest.approx(induced, rel=0.15)
+    assert answer["measurements"]["induced_speed"] == pytest.approx(induced, rel=0.05)
 
 
 def test_a_rotor_is_given_cells_of_its_own_and_room_for_its_own_size():

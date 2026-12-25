@@ -396,9 +396,12 @@ boundary
         regions.append("under { mode inside; levels ((1e15 %d)); }" % finer)
     for index, (disk, finer) in enumerate(zip(box.disks, box.swept)):
         # Round the force itself, and the jet behind it once coarser.
-        deep = 0.5 * DISK_LAYERS * box.cell(finer)
+        # A cell is halved where its middle is in here, and one twice as big whose middle is not may still reach into
+        # what pushes, by half its diagonal: left whole, it would push twice as deep there, and with twice the force.
+        reach = math.sqrt(3.0) * box.cell(finer)
+        deep = 0.5 * DISK_LAYERS * box.cell(finer) + reach
         for name, ahead, behind, wide, fine in (
-            ("rotor%d" % index, deep, deep, disk.radius * 1.05, finer),
+            ("rotor%d" % index, deep, deep, disk.radius + reach, finer),
             ("jet%d" % index, 0.5 * disk.radius, JET * disk.radius, disk.radius * 1.2, max(finer - 1, box.level - 1)),
         ):
             shapes.append(

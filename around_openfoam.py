@@ -508,6 +508,7 @@ class Walls:
         # And the middle of each cell on a wall, from the pyramids on its faces.
         neighbour = np.asarray(foam.read_labels(os.path.join(case, "constant", "polyMesh", "neighbour")), dtype=int)
         inner = len(neighbour)
+        self.owner, self.neighbour = owner, neighbour
         cell = np.concatenate([owner, neighbour])
         faces = np.concatenate([np.arange(len(owner)), np.arange(inner)])
         out = np.concatenate([np.ones(len(owner)), -np.ones(inner)])
@@ -515,7 +516,7 @@ class Walls:
         guess = np.stack([np.bincount(cell, self.middles[faces, k], self.cells) for k in range(3)], 1) / count[:, None]
         volumes = out * ((self.middles[faces] - guess[cell]) * self.areas[faces]).sum(axis=1) / 3.0
         tops = 0.75 * self.middles[faces] + 0.25 * guess[cell]
-        total = np.maximum(np.bincount(cell, volumes, self.cells), 1e-300)
+        self.volumes = total = np.maximum(np.bincount(cell, volumes, self.cells), 1e-300)
         self.centres = np.stack([np.bincount(cell, volumes * tops[:, k], self.cells) for k in range(3)], 1)
         self.centres /= total[:, None]
 
@@ -537,6 +538,25 @@ class Walls:
     def pressure(self, case, time):
         """The pressure on each face over the density: its cell's, as no pressure changes across a wall's layer."""
         return foam.read_field(case, time, "p", self.cells)[self.behind]
+
+    def driven(self, case, time, disk, cells):
+        """How fast the fluid goes through a rotor the way it pushes, over the cells it pushes in.
+
+        From what goes through the faces of those cells, which is what the solver holds
+        to come out as it went in, and not from the speed it has in the middle of each:
+        that one jumps wherever a force begins or ends. In a cell nothing is made or
+        lost in, the speed added up over it is each face's place times what goes out there.
+        """
+        import numpy as np
+
+        inner = len(self.neighbour)
+        flow = foam.read_field(case, time, "phi", inner)[:inner]
+        chosen = np.zeros(self.cells)
+        chosen[cells] = 1.0
+        # A face between two chosen cells is as much out of the one as into the other. None is a wall's: nothing goes there.
+        leaving = flow * (chosen[self.owner[:inner]] - chosen[self.neighbour])
+        far = (self.middles[:inner] - disk.center) @ disk.axis
+        return float((leaving * far).sum() / self.volumes[cells].sum())
 
     def load(self, case, time, nu, turbulent):
         """What the fluid pushes each face with, over the density: (its pressure, the force on it)."""
@@ -765,8 +785,7 @@ class Answer:
         self.moment = self.turned.sum(axis=1).mean(axis=0)
         self.wall = walls.y_plus(case, time, asked.nu) if asked.turbulent else None
         # How fast the fluid goes through each rotor the way it pushes, as the last iteration has it.
-        speeds = foam.read_field(case, self.time, "U", walls.cells) if swept else None
-        self.through = [float((speeds[cells] @ disk.axis).mean()) for disk, cells in zip(asked.disks, swept)]
+        self.through = [walls.driven(case, self.time, disk, cells) for disk, cells in zip(asked.disks, swept)]
 
     def untrusted(self, asked):
         """What says that these numbers are not to be relied on, as findings."""

@@ -270,9 +270,9 @@ One rotor of 254 mm pushing 3 N down, over a post 40 mm across, on Debian's v191
 
 | | By its momentum | Solved |
 | --- | --- | --- |
-| a hover, 12.7 mm cells on the post | 4.92 m/s through it | 4.86 m/s, and 0.121 N down on the post |
-| the same, 6.35 mm cells | 4.92 m/s | 5.23 m/s, and 0.111 N |
-| 9.83 m/s across it | 2.39 m/s more than the stream | 2.71 m/s |
+| a hover, 12.7 mm cells on the post | 4.92 m/s through it | 4.88 m/s, and 0.123 N down on the post |
+| the same, 6.35 mm cells | 4.92 m/s | 4.88 m/s, and 0.105 N |
+| 9.83 m/s across it | 2.39 m/s more than the stream | 2.31 m/s |
 
 The left column is `sqrt(T / (2 rho A))`, and Glauert's for a rotor going forward, which is a supposition of his and no
 law. In both the rotor is by itself, and the post is not in it.
