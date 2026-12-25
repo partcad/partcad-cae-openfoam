@@ -33,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 # The meta-wrapper's directory is on 'sys.path' when PartCAD runs a script, and
 # 'cae_support' lives there: what every implementation does around its solver.
@@ -153,6 +154,20 @@ def environment():
     return env
 
 
+def _die_with_us():
+    """In a solver about to start: have the kernel end it when what started it is gone, however that went.
+
+    A run that is stopped has its script killed, and a solver it had started went
+    on for as long as it had iterations left, with nobody to read what it came to.
+    """
+    import ctypes
+
+    try:
+        ctypes.CDLL(None).prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
+    except (AttributeError, OSError):
+        pass
+
+
 def run(case, application, *arguments, log=None):
     """Run one OpenFOAM application on a case and return what it printed.
 
@@ -169,7 +184,9 @@ def run(case, application, *arguments, log=None):
             [application, *arguments, "-case", case],
             stdout=f,
             stderr=subprocess.STDOUT,
-            env=env,
+            preexec_fn=_die_with_us if sys.platform.startswith("linux") else None,
+            # OpenFOAM asks the shell where it is, and doubts it when the two differ.
+            env=dict(env, PWD=os.path.realpath(case)),
             cwd=case,
         )
     text = open(log, errors="replace").read()
@@ -191,6 +208,19 @@ _HEADER = """FoamFile
     object      %s;
 }
 """
+
+
+def kept_in(case):
+    """Where a run's case goes: `case`, or a directory of its own under `PARTCAD_OPENFOAM_CASE`, for who looks at one.
+
+    Its own, because several runs may be made at once - a check of two objects is -
+    and one would clear away what another was solving.
+    """
+    kept = os.environ.get("PARTCAD_OPENFOAM_CASE")
+    if not kept:
+        return case
+    os.makedirs(kept, exist_ok=True)
+    return tempfile.mkdtemp(prefix="run-", dir=kept)
 
 
 def write(case, relative, cls, body):
@@ -370,6 +400,70 @@ def face_area(points, face):
     return 0.5 * (sx * sx + sy * sy + sz * sz) ** 0.5
 
 
+def developed_profile(case, name):
+    """How fast a slow flow goes through each face of a patch, over its mean: that of a long duct of the patch's shape.
+
+    Far down a straight duct the flow is laminar and no longer changes, and what it does over a cross-section has one
+    answer whatever the fluid is: its second derivatives add up to the same everywhere, and it stands still at the rim.
+    That is solved here on the patch's own faces, each with its neighbours over the edges they share, so it is a
+    parabola in a round bore and what it should be in any other. The mean, by area, is 1.
+    """
+    import numpy as np
+
+    points, faces = np.asarray(read_points(case)), read_faces(case)
+    start, count = read_boundary(case).get(name, (None, 0, 0))[1:]
+    if not count:
+        raise support.ToolFailed("The mesh has nothing of the inlet '%s'" % name)
+    centres, areas, looks, edges = np.zeros((count, 3)), np.zeros(count), np.zeros((count, 3)), {}
+    for index, face in enumerate(faces[start : start + count]):
+        corners = points[face]
+        following = np.roll(corners, -1, axis=0)
+        middle = corners.mean(axis=0)
+        pieces = 0.5 * np.cross(corners - middle, following - middle)
+        looks[index] = pieces.sum(axis=0)
+        areas[index] = np.linalg.norm(looks[index])
+        share = np.linalg.norm(pieces, axis=1)
+        centres[index] = ((corners + following + middle) / 3.0 * share[:, None]).sum(axis=0) / share.sum()
+        for here, there in zip(face, face[1:] + face[:1]):
+            edges.setdefault((min(here, there), max(here, there)), []).append(index)
+    # Across each edge: how long it is, over how far apart what it is between is.
+    held, one, other, shared = np.zeros(count), [], [], []
+    for (here, there), sides in edges.items():
+        along = points[there] - points[here]
+        long = np.linalg.norm(along)
+        if len(sides) == 2:
+            one.append(sides[0])
+            other.append(sides[1])
+            shared.append(long / np.linalg.norm(centres[sides[1]] - centres[sides[0]]))
+        else:
+            apart = np.linalg.norm(np.cross(centres[sides[0]] - points[here], along)) / long
+            held[sides[0]] += long / max(apart, 1e-300)
+    one, other, shared = np.asarray(one, dtype=int), np.asarray(other, dtype=int), np.asarray(shared)
+    diagonal = held + np.bincount(one, shared, count) + np.bincount(other, shared, count)
+
+    def spread(speeds):
+        return (
+            diagonal * speeds
+            - np.bincount(one, shared * speeds[other], count)
+            - np.bincount(other, shared * speeds[one], count)
+        )
+
+    # Conjugate gradients: what is asked is symmetric, and as large as the patch has faces.
+    speeds, left = np.zeros(count), areas.copy()
+    towards = eased = left / diagonal
+    was = left @ eased
+    for _step in range(10 * count + 10):
+        moved = spread(towards)
+        by = was / (towards @ moved)
+        speeds, left = speeds + by * towards, left - by * moved
+        if np.linalg.norm(left) <= 1e-9 * np.linalg.norm(areas):
+            break
+        eased = left / diagonal
+        now = left @ eased
+        towards, was = eased + now / was * towards, now
+    return speeds * areas.sum() / (speeds @ areas), areas, looks / areas[:, None]
+
+
 def patch_areas(case, patches):
     """Patch name -> the area of each of its faces, in the order its values are written in.
 
@@ -441,3 +535,77 @@ def boundary_surface(case, per_cell, patches=None):
             for k in range(1, len(face) - 1):
                 triangles.append((base, base + k, base + k + 1))
     return vertices, triangles, values
+
+
+# --------------------------------------------------------------------------- #
+# Reading a large mesh, over NumPy                                            #
+# --------------------------------------------------------------------------- #
+
+
+def _numbers_of(body, kind=float):
+    """Every number of a list's body, brackets and all, as one flat array."""
+    import numpy as np
+
+    return np.array(body.replace("(", " ").replace(")", " ").split(), dtype=kind)
+
+
+def _first_list(text, start=0):
+    """'_list_after()' for a list that is the last thing in its file, whose end is not looked for by character."""
+    match = re.compile(r"(\d+)\s*\(").search(text, start)
+    if not match:
+        raise support.ToolFailed("OpenFOAM wrote a list this cannot read")
+    return int(match.group(1)), text[match.end() : text.rindex(")")]
+
+
+def read_numbers(path, width):
+    """A file holding one list of vectors, as an array of 'width' numbers each."""
+    count, body = _first_list(_content(path))
+    return _numbers_of(body).reshape(-1, width)[:count]
+
+
+def read_labels(path):
+    """A file holding one list of indices."""
+    count, body = _first_list(_content(path))
+    return _numbers_of(body, int)[:count]
+
+
+def read_faces_flat(case):
+    """Every face of the mesh, end to end: (how many corners each has, their point indices)."""
+    import numpy as np
+
+    path = os.path.join(case, "constant", "polyMesh", "faces")
+    if _class_of(path) == "faceCompactList":
+        faces = read_faces(case)
+        return np.asarray([len(face) for face in faces]), np.concatenate([np.asarray(face) for face in faces])
+    count, body = _first_list(_content(path))
+    sizes, corners = [], []
+    for size, labels in re.findall(r"(\d+)\s*\(([^)]*)\)", body):
+        sizes.append(int(size))
+        corners.extend(labels.split())
+    return np.asarray(sizes[:count]), np.asarray(corners, dtype=int)
+
+
+def read_field(case, time, name, count):
+    """A field's value in every cell at 'time', as an array."""
+    import numpy as np
+
+    path = os.path.join(case, time, name)
+    text = _content(path)
+    width = 3 if _class_of(path) == "volVectorField" else 1
+    uniform = re.search(r"internalField\s+uniform\s+(\([^)]*\)|%s)\s*;" % _NUMBER, text)
+    if uniform:
+        values = np.tile(_numbers_of(uniform.group(1)), (count, 1))
+    else:
+        start = re.search(r"internalField\s+nonuniform\s+List<\w+>\s*(\d+)\s*\(", text)
+        if start is None:
+            raise support.ToolFailed("OpenFOAM wrote a '%s' this cannot read" % name)
+        values = _numbers_of(text[start.end() : text.index(";", start.end())])[: count * width].reshape(-1, width)
+    return values if width == 3 else values[:, 0]
+
+
+def times(case):
+    """The times the case has fields of, but for what it started with, in order."""
+    found = [each for each in os.listdir(case) if re.fullmatch(r"\d+(\.\d+)?", each) and float(each) > 0]
+    if not found:
+        raise support.ToolFailed("OpenFOAM wrote no result")
+    return sorted(found, key=float)
