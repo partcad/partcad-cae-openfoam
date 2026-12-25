@@ -23,7 +23,7 @@ cover (PartCAD has turned each port's sketch into faces before this runs):
   that inlet at 63.7 Pa above the outlet.
 * `flow:` and `speed:` name how much of it comes in at an inlet, or how fast: PartCAD hands
   over both of whichever was stated, and the pressure that takes is what is found. The
-  flow comes in with the profile it has inside, as it would out of a long pipe.
+  flow comes in with the profile it would have out of a long duct of its shape.
 * `outlet:` names where it **leaves**, held at the reference pressure.
 * Every other surface is a **wall**: no slip, the fluid is held still against
   it. `fix:` may name walls as well; it changes nothing, since everything that
@@ -148,6 +148,11 @@ def _analyse(path, request):
                 case, "polyDualMesh", "%g" % float(request.get("feature_angle", 70)), "-overwrite", "-concaveMultiCells"
             )
 
+        if rates:
+            # How the flow comes in is of the mesh's own faces, which there are only now.
+            let_in = {name: _let_in(case, name, rate) for name, rate in rates.items()}
+            _write_case(case, request, pressures, list(outlets), walls, density, viscosity, let_in)
+
         log = foam.run(case, "simpleFoam")
         iterations = _iterations(log)
         time = foam.latest_time(case)
@@ -239,6 +244,17 @@ def _hand_over(path, request, points, triangles, pressure, location="point"):
         pressure = [value for value in pressure for _ in range(3)]
         triangles = [(k, k + 1, k + 2) for k in range(0, len(points), 3)]
     support.write_glb(path, points, triangles, pressure)
+
+
+def _let_in(case, name, rate):
+    """The speed at each face of an inlet that is let `rate` in, in m^3/s, as OpenFOAM writes a field on a patch."""
+    speeds, areas, looks = foam.developed_profile(case, name)
+    # A face of the mesh's edge looks out of the fluid, and the flow goes the other way.
+    inwards = -(speeds * rate / areas.sum())[:, None] * looks
+    return "nonuniform List<vector> %d ( %s )" % (
+        len(inwards),
+        " ".join("(%.10g %.10g %.10g)" % tuple(v) for v in inwards),
+    )
 
 
 def _measurements(flow, peak_speed, pressure_drop, outlet_area, density, viscosity):
@@ -375,7 +391,7 @@ def _write_case(case, request, pressures, outlets, walls, density, viscosity, ra
     pressure and the outlets at zero, and the velocity on both is left to follow
     from that ('pressureInletOutletVelocity'), which is how a flow driven by a
     pressure difference is posed. An inlet of `rates` is let so many m^3/s in through, with the
-    profile the flow has just inside of it. Walls are no-slip.
+    profile it would have out of a long duct. Walls are no-slip.
     """
     iterations = int(request.get("iterations", 2000))
     residual = float(request.get("residual", 1e-6))
@@ -443,13 +459,12 @@ relaxationFactors { equations { U 0.9; ".*" 0.9; } fields { p 1.0; } }
     for name, value in pressures.items():
         p_patches.append("    %s { type fixedValue; value uniform %.10g; }" % (name, value / density))
         u_patches.append("    %s { type pressureInletOutletVelocity; value uniform (0 0 0); }" % name)
-    for name, rate in (rates or {}).items():
+    for name, let_in in (rates or {}).items():
         # The gradient the flow has there, which is next to none: written with its values, unlike 'zeroGradient'.
         p_patches.append("    %s { type fixedFluxPressure; value uniform 0; }" % name)
-        u_patches.append(
-            "    %s { type flowRateInletVelocity; volumetricFlowRate constant %.10g; extrapolateProfile yes; "
-            "value uniform (0 0 0); }" % (name, rate)
-        )
+        # A number until there is a mesh to say it face by face for.
+        value = let_in if isinstance(let_in, str) else "uniform (0 0 0)"
+        u_patches.append("    %s { type fixedValue; value %s; }" % (name, value))
     for name in outlets:
         p_patches.append("    %s { type fixedValue; value uniform 0; }" % name)
         u_patches.append("    %s { type pressureInletOutletVelocity; value uniform (0 0 0); }" % name)

@@ -21,6 +21,7 @@ sandbox helpers the script imports; see `conftest.py`).
 
 import math
 import os
+import re
 
 import pytest
 
@@ -165,12 +166,58 @@ def test_the_case_holds_the_inlets_at_their_pressure(tmp_path):
     assert "nu 0.0001111111111;" in open(os.path.join(case, "constant", "transportProperties")).read()
 
 
+def _duct(case, cells):
+    """An inlet of `cells` by `cells` squares that is a metre a side, and the case it is of."""
+    foam.write(
+        case,
+        "constant/polyMesh/points",
+        "vectorField",
+        "%d\n(\n%s\n)\n"
+        % (
+            (cells + 1) ** 2,
+            "\n".join("(%.9g %.9g 0)" % (i / cells, j / cells) for j in range(cells + 1) for i in range(cells + 1)),
+        ),
+    )
+    corner = lambda i, j: j * (cells + 1) + i  # noqa: E731
+    faces = [
+        "4(%d %d %d %d)" % (corner(i, j), corner(i, j + 1), corner(i + 1, j + 1), corner(i + 1, j))
+        for j in range(cells)
+        for i in range(cells)
+    ]
+    foam.write(case, "constant/polyMesh/faces", "faceList", "%d\n(\n%s\n)\n" % (len(faces), "\n".join(faces)))
+    foam.write(
+        case,
+        "constant/polyMesh/boundary",
+        "polyBoundaryMesh",
+        "1\n(\n    fed0 { type patch; nFaces %d; startFace 0; }\n)\n" % len(faces),
+    )
+    return case
+
+
+def test_what_comes_in_has_the_profile_of_a_long_duct(tmp_path):
+    """A square one, whose fastest is 2.0963 times its mean, by the Fourier series that solves it."""
+    np = pytest.importorskip("numpy")
+    speeds, areas, looks = foam.developed_profile(_duct(str(tmp_path), 41), "fed0")
+    assert (speeds * areas).sum() == pytest.approx(1.0) and areas.sum() == pytest.approx(1.0)
+    assert speeds.max() == speeds[len(speeds) // 2] == pytest.approx(2.0963, rel=0.005)
+    # Slowest in the corners, and the same from every side.
+    square = speeds.reshape(41, 41)
+    assert square[0, 0] == speeds.min() > 0
+    assert np.allclose(square, square.T, rtol=1e-6) and np.allclose(square, square[::-1], rtol=1e-6)
+    assert np.allclose(looks, [[0.0, 0.0, -1.0]] * len(speeds))
+
+
 def test_an_inlet_that_is_fed_lets_so_much_in(tmp_path):
-    case = str(tmp_path)
-    cfd_openfoam._write_case(case, {}, {}, ["outlet0"], ["walls"], 900.0, 0.1, {"fed0": 1.5e-6})
+    case = _duct(str(tmp_path), 3)
+    let_in = cfd_openfoam._let_in(case, "fed0", 1.5e-6)
+    cfd_openfoam._write_case(case, {}, {}, ["outlet0"], ["walls"], 900.0, 0.1, {"fed0": let_in})
     assert "fed0 { type fixedFluxPressure;" in open(os.path.join(case, "0", "p")).read()
     velocity = open(os.path.join(case, "0", "U")).read()
-    assert "fed0 { type flowRateInletVelocity; volumetricFlowRate constant 1.5e-06; extrapolateProfile yes;" in velocity
+    assert "fed0 { type fixedValue; value nonuniform List<vector> 9 ( (" in velocity
+    # Into the fluid, which is where a face of the mesh's edge does not look, and all of the rate.
+    each = [tuple(map(float, one)) for one in re.findall(r"\((\S+) (\S+) (\S+)\)", let_in)]
+    assert sum(z / 9 for _x, _y, z in each) == pytest.approx(1.5e-6, rel=1e-6)
+    assert all(z > 0 for _x, _y, z in each)
 
 
 def test_an_analysis_with_no_outlet_says_what_is_missing():
@@ -386,8 +433,8 @@ def test_a_pipe_that_is_let_so_much_takes_the_pressure_that_would_drive_it(tmp_p
     # Of the mesh's own bore, which is cut into flat sides, so that a speed over it lets a little less in.
     assert measured["flow_rate"] == pytest.approx(rate, rel=1e-3) and result["findings"] == []
     assert measured["pressure_drop"] == pytest.approx(DRIVE, rel=0.02)
-    # The profile at the inlet is that of the cells just inside, scaled to the rate: a little too sharp there.
-    assert measured["peak_speed"] == pytest.approx(2 * rate / BORE, rel=0.06)
+    # It comes in as a parabola, and so is nowhere faster than one.
+    assert measured["peak_speed"] == pytest.approx(2 * rate / BORE, rel=0.02)
     assert "m^3/s let in" in result["notes"][0]
 
 

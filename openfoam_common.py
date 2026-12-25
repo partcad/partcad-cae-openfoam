@@ -400,6 +400,70 @@ def face_area(points, face):
     return 0.5 * (sx * sx + sy * sy + sz * sz) ** 0.5
 
 
+def developed_profile(case, name):
+    """How fast a slow flow goes through each face of a patch, over its mean: that of a long duct of the patch's shape.
+
+    Far down a straight duct the flow is laminar and no longer changes, and what it does over a cross-section has one
+    answer whatever the fluid is: its second derivatives add up to the same everywhere, and it stands still at the rim.
+    That is solved here on the patch's own faces, each with its neighbours over the edges they share, so it is a
+    parabola in a round bore and what it should be in any other. The mean, by area, is 1.
+    """
+    import numpy as np
+
+    points, faces = np.asarray(read_points(case)), read_faces(case)
+    start, count = read_boundary(case).get(name, (None, 0, 0))[1:]
+    if not count:
+        raise support.ToolFailed("The mesh has nothing of the inlet '%s'" % name)
+    centres, areas, looks, edges = np.zeros((count, 3)), np.zeros(count), np.zeros((count, 3)), {}
+    for index, face in enumerate(faces[start : start + count]):
+        corners = points[face]
+        following = np.roll(corners, -1, axis=0)
+        middle = corners.mean(axis=0)
+        pieces = 0.5 * np.cross(corners - middle, following - middle)
+        looks[index] = pieces.sum(axis=0)
+        areas[index] = np.linalg.norm(looks[index])
+        share = np.linalg.norm(pieces, axis=1)
+        centres[index] = ((corners + following + middle) / 3.0 * share[:, None]).sum(axis=0) / share.sum()
+        for here, there in zip(face, face[1:] + face[:1]):
+            edges.setdefault((min(here, there), max(here, there)), []).append(index)
+    # Across each edge: how long it is, over how far apart what it is between is.
+    held, one, other, shared = np.zeros(count), [], [], []
+    for (here, there), sides in edges.items():
+        along = points[there] - points[here]
+        long = np.linalg.norm(along)
+        if len(sides) == 2:
+            one.append(sides[0])
+            other.append(sides[1])
+            shared.append(long / np.linalg.norm(centres[sides[1]] - centres[sides[0]]))
+        else:
+            apart = np.linalg.norm(np.cross(centres[sides[0]] - points[here], along)) / long
+            held[sides[0]] += long / max(apart, 1e-300)
+    one, other, shared = np.asarray(one, dtype=int), np.asarray(other, dtype=int), np.asarray(shared)
+    diagonal = held + np.bincount(one, shared, count) + np.bincount(other, shared, count)
+
+    def spread(speeds):
+        return (
+            diagonal * speeds
+            - np.bincount(one, shared * speeds[other], count)
+            - np.bincount(other, shared * speeds[one], count)
+        )
+
+    # Conjugate gradients: what is asked is symmetric, and as large as the patch has faces.
+    speeds, left = np.zeros(count), areas.copy()
+    towards = eased = left / diagonal
+    was = left @ eased
+    for _step in range(10 * count + 10):
+        moved = spread(towards)
+        by = was / (towards @ moved)
+        speeds, left = speeds + by * towards, left - by * moved
+        if np.linalg.norm(left) <= 1e-9 * np.linalg.norm(areas):
+            break
+        eased = left / diagonal
+        now = left @ eased
+        towards, was = eased + now / was * towards, now
+    return speeds * areas.sum() / (speeds @ areas), areas, looks / areas[:, None]
+
+
 def patch_areas(case, patches):
     """Patch name -> the area of each of its faces, in the order its values are written in.
 
