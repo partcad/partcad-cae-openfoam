@@ -72,12 +72,18 @@ ABSURD = 20.0
 # How many times the force is looked at over all of the iterations, and how few of them say nothing.
 SAMPLES = 40
 FEWEST = 5
-# A force that stayed within this much of its mean over this many looks stands still, and is not solved for any longer.
+# A flow every load of which stayed within this much of its mean over this many looks stands still, and is not solved
+# for any longer.
 STILL, LOOKS = 0.005, 8
 # How far one of them may be from their mean, in what their mean may still have moved.
 SWING = 2.0
+# How many loads of members that had not settled a warning names.
+NAMED = 4
 # A force smaller than this much of the stream's pressure on the shadow is none, and is not what one is held against.
 NO_FORCE = 0.02
+# And what one member bears is held against no less than this much of what the whole object does: a foot of a chair may
+# swing by a tenth of next to nothing, and no number that is read is any the worse for it.
+OF_THE_WHOLE = 0.10
 
 # Faster than this much of the speed of sound, a gas is no longer incompressible.
 MACH = 0.3
@@ -600,24 +606,49 @@ class Walls:
         return np.asarray(points), np.asarray(triangles, dtype=int), np.asarray(faces, dtype=int)
 
 
-def settled(history, pressing):
-    """The mean of a history of the force, how far that still moved, and how far the force swings about it.
+def settled(history, pressing, least=0.0):
+    """The mean of a history of a force, how far that still moved, and how far the force swings about it.
 
     Both are over the force itself. One that is next to none, beside `pressing`, what
     the stream presses on the object's shadow with, is held against that instead: what
-    a flow leaves of nothing swings as it likes.
+    a flow leaves of nothing swings as it likes. Of a moment likewise, beside that
+    pressing at the end of an arm. And `least` is what it is held against at the least.
     """
     import numpy as np
 
     history = np.asarray(history, dtype=float)
     mean = history.mean(axis=0)
-    scale = max(float(np.linalg.norm(mean)), NO_FORCE * pressing)
+    scale = max(float(np.linalg.norm(mean)), NO_FORCE * pressing, least)
     if len(history) < 2 or scale <= 0:
         return mean, 0.0, 0.0
     half = len(history) // 2
     moved = float(np.linalg.norm(history[:half].mean(axis=0) - history[-half:].mean(axis=0)))
     swing = float(np.linalg.norm(history - mean, axis=1).max())
     return mean, moved / scale, swing / scale
+
+
+def swings(pushed, turned, members, pressing, size):
+    """How still each load that is reported stood: [(whose it is, which, how far its mean moved, how far it swung)].
+
+    `pushed` and `turned` are the force and the moment on each of `members`, over the
+    looks; None is whose the whole object's are, which come first. Members can push
+    against each other and leave a force that stands still, and a push can wander over
+    the object and leave the same: so it is each of them, and not their sum alone. A
+    moment is beside what the stream presses with at the end of an arm of `size`, the
+    object's largest dimension: not of the reference length, which is anybody's to
+    state. A member's is held against no less than a tenth of the whole's.
+    """
+    import numpy as np
+
+    found, held = [], {}
+    for which, history, scale in (("force", pushed, pressing), ("moment", turned, pressing * size)):
+        mean, moved, swing = settled(history.sum(axis=1), scale)
+        found.append((None, which, moved, swing))
+        held[which] = history, scale, OF_THE_WHOLE * float(np.linalg.norm(mean))
+    for index, name in enumerate(members if len(members) > 1 else ()):
+        for which, (history, scale, least) in held.items():
+            found.append((name, which, *settled(history[:, index], scale, least)[1:]))
+    return found
 
 
 def _trust(message):
@@ -657,11 +688,13 @@ class Case:
             beside["surroundings"] = flow_shape.triangles_of(request["surroundings"]) * 1e-3
         self.disks = [Disk(each, turn, self.density) for each in request.get("boundary") or [] if each.get("disk")]
         rims = [np.stack([disk.center - disk.radius, disk.center + disk.radius])[None] for disk in self.disks]
+        # The same along the scene's axes, which is another box of another size.
+        upright = [turn.T @ disk.center + np.asarray([[-disk.radius], [disk.radius]]) for disk in self.disks]
         # Their sizes are along the scene's axes, and so the same from whichever side the stream comes.
         self.size = mesh.extent_of(np.concatenate(list(own.values())))
         self.whole = mesh.extent_of(np.concatenate([*own.values(), *beside.values()]))
         if rims:
-            self.whole = max(self.whole, mesh.extent_of(np.concatenate(rims, axis=1)))
+            self.whole = max(self.whole, mesh.extent_of(np.concatenate(upright)))
         self.bodies = {name: each @ turn.T for name, each in own.items()}
         self.others = {name: each @ turn.T for name, each in beside.items()}
         self.names = {name: member for name, member in zip(self.bodies, members)}
@@ -685,6 +718,10 @@ class Case:
                 "too small, for there to be any turbulence: state a medium with no 'profile'"
             )
         self.wind = Wind(profile, self.speed, self.floor) if profile else None
+        # A wind that is slower near the ground is faster than it is stated to be over the height it is stated at.
+        self.fastest = self.fast
+        if self.wind is not None:
+            self.fastest = max(self.fast, self.wind.at(float(self.everything[1][2]) - self.floor))
         self.pressing = 0.5 * self.density * self.speed**2 * float(request["silhouette"]["area"]) * 1e-6
         self.pressing = max([self.pressing, sum(each.thrust for each in self.disks)])
         self.shadow = mesh.shadow_of(np.concatenate([*self.bodies.values(), *self.others.values()]))
@@ -692,10 +729,10 @@ class Case:
 
     @property
     def mach(self):
-        """How fast the stream is beside the speed of sound in it, for a gas; None for a liquid."""
+        """How fast the stream is, where it is fastest, beside the speed of sound in it, for a gas; None for a liquid."""
         if self.density >= GAS_BELOW:
             return None
-        return self.fast / math.sqrt(RATIO_OF_HEATS * ATMOSPHERE / self.density)
+        return self.fastest / math.sqrt(RATIO_OF_HEATS * ATMOSPHERE / self.density)
 
     def box(self, mesh_size):
         """The box it is solved in, with its cells: refused where what stands in it is most of a duct."""
@@ -756,6 +793,7 @@ class Answer:
                 % ", ".join(asked.names.get(each, "the object") for each in lost or asked.bodies)
             )
         self.walls = walls = Walls(case, self.met)
+        self.members = [asked.names[name] for name in self.met] if asked.members else []
         density, count = asked.density, len(self.met)
         allowed = float(asked.request.get("settled_residual", 0.01))
         times, pushed, turned, pressures = [], [], [], []
@@ -770,7 +808,7 @@ class Answer:
             if still or (
                 len(times) >= LOOKS
                 and (residual is None or residual < allowed)
-                and settled(np.asarray(pushed[-LOOKS:]).sum(axis=1), asked.pressing)[2] < STILL
+                and all(each[3] < STILL for each in self.swung(pushed[-LOOKS:], turned[-LOOKS:], asked))
             ):
                 break
         # What it came to where it stands still, and otherwise what it went through over the last of the iterations.
@@ -780,6 +818,7 @@ class Answer:
         self.pressure = np.mean(pressures[-looked:], axis=0)
         self.window = times[-1] - times[-looked]
         self.force, self.moved, self.swing = settled(self.pushed.sum(axis=1), asked.pressing)
+        self.loads = self.swung(self.pushed, self.turned, asked)
         if not np.isfinite(self.force).all() or float(np.linalg.norm(self.force)) > ABSURD * asked.pressing:
             raise support.ToolFailed(GREW)
         self.moment = self.turned.sum(axis=1).mean(axis=0)
@@ -787,12 +826,49 @@ class Answer:
         # How fast the fluid goes through each rotor the way it pushes, as the last iteration has it.
         self.through = [walls.driven(case, self.time, disk, cells) for disk, cells in zip(asked.disks, swept)]
 
+    def swung(self, pushed, turned, asked):
+        """How still each load of this answer stood over some looks at them ('swings')."""
+        import numpy as np
+
+        return swings(np.asarray(pushed), np.asarray(turned), self.members, asked.pressing, asked.size)
+
+    def over(self, limit):
+        """The loads of it that had not settled to within `limit`, as 'swings' has them, the worst of them first."""
+        by = [(max(moved / limit, swing / (SWING * limit)), each) for each in self.loads for moved, swing in [each[2:]]]
+        return [each for much, each in sorted(by, key=lambda one: -one[0]) if much > 1.0]
+
+    def restless(self, asked):
+        """What members bear that had not settled, of an answer that is no worse for it otherwise.
+
+        As {member: {which load: how far off}}, over what each is held against, and as a warning that says the
+        same. None of it where the flow stood still, or where too little was looked at to tell.
+        """
+        limit = float(asked.request.get("settled", 0.05))
+        over = [] if self.still or len(self.pushed) < FEWEST else [each for each in self.over(limit) if each[0]]
+        found = {}
+        for member, which, moved, swing in over:
+            found.setdefault(member, {})[which] = max(moved, swing)
+        if not found:
+            return found, []
+        said = [
+            "the %s on '%s' moved by %.1f %% and swung by %.1f %%" % (w, m, 100 * a, 100 * b) for m, w, a, b in over
+        ]
+        more = "; and %d more, which 'bodies' has" % (len(said) - NAMED) if len(said) > NAMED else ""
+        return found, [
+            "What some members bear did not settle, and is not to be relied on: over the last %d iterations %s%s. That is of "
+            "each itself, or of a tenth of what the whole object bears where that is more, with %.1f %% and %.1f %% allowed. "
+            "What is said of the whole object is no worse for it. Raise 'iterations_around', or refine the mesh "
+            "('mesh_size')" % (self.window, "; ".join(said[:NAMED]), more, 100 * limit, 100 * SWING * limit)
+        ]
+
     def untrusted(self, asked):
         """What says that these numbers are not to be relied on, as findings."""
         request, findings = asked.request, []
         limit = float(request.get("settled", 0.05))
         if not self.still:
             count = len(self.pushed)
+            # The whole object's: what a member bears is no part of what is asked of the object, and is warned of ('restless').
+            over = [each for each in self.over(limit) if each[0] is None]
             if count < FEWEST:
                 findings.append(
                     _trust(
@@ -800,13 +876,22 @@ class Answer:
                         "'iterations_around'" % count
                     )
                 )
-            elif self.moved > limit or self.swing > SWING * limit:
+            elif over:
+                _whole, which, moved, swing = over[0]
                 findings.append(
                     _trust(
-                        "The force did not settle: over the last %d iterations its mean still moved by %.1f %% of it, "
-                        "with %.1f %% allowed, and it swung by %.1f %% about that, with %.1f %% allowed. Raise "
+                        "The %s did not settle: over the last %d iterations its mean still moved by %.1f %% of it, "
+                        "with %.1f %% allowed, and it swung by %.1f %% about that, with %.1f %% allowed%s. Raise "
                         "'iterations_around', or refine the mesh ('mesh_size')"
-                        % (self.window, 100 * self.moved, 100 * limit, 100 * self.swing, 100 * SWING * limit)
+                        % (
+                            which,
+                            self.window,
+                            100 * moved,
+                            100 * limit,
+                            100 * swing,
+                            100 * SWING * limit,
+                            "; nor did the %s" % over[1][1] if len(over) > 1 else "",
+                        )
                     )
                 )
             allowed = float(request.get("settled_residual", 0.01))
@@ -905,6 +990,10 @@ def analyse(request, case, hand_over):
                 "force": scene(found.pushed[:, index].mean(axis=0)),
                 "moment": scene(found.turned[:, index].mean(axis=0)),
             }
+    restless, warnings = found.restless(asked)
+    for member, loads in restless.items():
+        # Beside the numbers it is of, for whoever reads those: a scenario that takes one of them for its own load too.
+        measured["bodies"][member]["unsettled"] = loads
     if asked.disks:
         along = [asked.speed * float(disk.axis[0]) for disk in asked.disks]
         measured["induced_speed"] = max(each - own for each, own in zip(found.through, along))
@@ -986,7 +1075,14 @@ def analyse(request, case, hand_over):
             "Inside the others, out of the stream and pushed by none of it: %s"
             % ", ".join(asked.names.get(each, "the object") for each in asked.survey.hidden)
         )
-    return {"success": True, "findings": findings, "measurements": measured, "quality": quality, "notes": notes}
+    return {
+        "success": True,
+        "findings": findings,
+        "warnings": warnings,
+        "measurements": measured,
+        "quality": quality,
+        "notes": notes,
+    }
 
 
 def _residual(log):

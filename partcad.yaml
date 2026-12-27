@@ -112,9 +112,9 @@ cae:
     # A flow around an object. `mesh_size` is there how big a cell may be at the
     # object, as a fraction of the object's largest dimension; the cells are the
     # world's, halved until they are no bigger. What is thinner than
-    # `cells_across` of them, or a gap that is narrower, is given cells of its
-    # own, over `thin_levels` halvings at most, and is a finding where that is
-    # not enough. So is a surface more than `wall_share` of which has cells past
+    # `cells_across` of them, or the narrowest gap where it is narrower, is given
+    # cells of its own, over `thin_levels` halvings at most, and is a finding
+    # where that is not enough. So is a surface more than `wall_share` of which has cells past
     # where a wall function is one.
     cells_across: 3
     thin_levels: 2
@@ -129,9 +129,10 @@ cae:
 
     # What a bluff body leaves behind it seldom stands still, so it is solved for
     # at most so many iterations. One that stands still before that is done; of
-    # any other the force is the mean over the second half of them. One whose mean still moved by more
-    # than `settled` of itself, or that swung by more than twice that about it,
-    # is a finding; so is a pressure whose residual is over `settled_residual`.
+    # any other the force is the mean over the second half of them. A force or a
+    # moment whose mean still moved by more than `settled` of itself, or that
+    # swung by more than twice that about it, is a finding, and a warning where
+    # it is of one member alone; so is a pressure whose residual is over `settled_residual`.
     iterations_around: 1000
     settled: 0.05
     settled_residual: 0.01

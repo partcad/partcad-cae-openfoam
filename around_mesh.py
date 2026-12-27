@@ -17,7 +17,8 @@ a box for a house.
 is asked for. At the object they are halved until they are no bigger than
 `mesh_size` of the object's own largest dimension, so a finer setting halves them
 once more and never makes the world coarser, and a stream from another side meets
-the same cells. A member that is thin, and a gap that is narrow, are given cells of
+the same cells. A member that is thin, and the narrowest gap there is - over the ground,
+between two members, within one or to what stands beside the object - are given cells of
 their own, `cells_across` of them, as far as `thin_levels` halvings go: what is still
 too coarse then is told, and not hidden.
 """
@@ -271,6 +272,8 @@ class Box:
         # Members with cells of their own, and the gap over the floor: (its height, the level of it).
         self.levels = {}
         self.under = None
+        # Any other gap: (whose surface it is along, how wide it is, the level of it).
+        self.narrow = None
         # The rotors, and the level of the cells each is in.
         self.disks, self.swept = [], []
 
@@ -289,11 +292,17 @@ class Box:
         """Give what is thin, and what is narrow, `across` cells, over at most `finer` halvings more than the rest."""
         for name, thick in survey.thick.items():
             self.levels[name] = min(max(self.level, self.halved_to(thick / across)), self.level + finer)
-        if survey.gap is not None and survey.gap[2]:
-            height = survey.gap[0]
-            level = min(self.halved_to(height / across), self.level + finer)
-            if level >= self.level:
-                self.under = (height, level)
+        if survey.gap is not None:
+            wide, (one, _other), floor = survey.gap
+            level = min(self.halved_to(wide / across), self.level + finer)
+            if floor:
+                if level >= self.level:
+                    self.under = (wide, level)
+            elif level > self.levels.get(one, self.level):
+                # As far out from the member as what faces it. That one's surface is met by the same cells there, and
+                # keeps its own everywhere else: it may be a house.
+                self.levels[one] = level
+                self.narrow = (one, wide, level)
 
     def sweep(self, disks):
         """Give each rotor cells small enough to push evenly over what it sweeps."""
@@ -394,6 +403,9 @@ boundary
             )
         )
         regions.append("under { mode inside; levels ((1e15 %d)); }" % finer)
+    if box.narrow is not None:
+        name, wide, finer = box.narrow
+        regions.append("%s { mode distance; levels ((%.9g %d)); }" % (name, wide, finer))
     for index, (disk, finer) in enumerate(zip(box.disks, box.swept)):
         # Round the force itself, and the jet behind it once coarser.
         # A cell is halved where its middle is in here, and one twice as big whose middle is not may still reach into

@@ -150,7 +150,8 @@ def _analyse(path, request):
 
         if rates:
             # How the flow comes in is of the mesh's own faces, which there are only now.
-            let_in = {name: _let_in(case, name, rate) for name, rate in rates.items()}
+            mesh = foam.read_points(case), foam.read_faces(case)
+            let_in = {name: _let_in(case, name, rate, mesh) for name, rate in rates.items()}
             _write_case(case, request, pressures, list(outlets), walls, density, viscosity, let_in)
 
         log = foam.run(case, "simpleFoam")
@@ -246,9 +247,9 @@ def _hand_over(path, request, points, triangles, pressure, location="point"):
     support.write_glb(path, points, triangles, pressure)
 
 
-def _let_in(case, name, rate):
+def _let_in(case, name, rate, mesh=None):
     """The speed at each face of an inlet that is let `rate` in, in m^3/s, as OpenFOAM writes a field on a patch."""
-    speeds, areas, looks = foam.developed_profile(case, name)
+    speeds, areas, looks = foam.developed_profile(case, name, mesh)
     # A face of the mesh's edge looks out of the fluid, and the flow goes the other way.
     inwards = -(speeds * rate / areas.sum())[:, None] * looks
     return "nonuniform List<vector> %d ( %s )" % (

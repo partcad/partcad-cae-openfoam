@@ -181,16 +181,19 @@ stream with a `pitch` over a ground would go into it, and is refused here.
    cells are 0.4 of a size, and are halved until they are no bigger than `mesh_size` of the object's own largest
    dimension at the object, and twice that in its wake. So `mesh_size` is a bound and `cell_size` what it came to: 0.035
    gives the cells of 0.025. Three thinner layers lie on the object's surface, and its edges are kept sharp.
-3. A member that is thin, and a gap between the object and the ground, are given finer cells of their own: `cells_across`
-   of them across it, over `thin_levels` more halvings at most. What is thin is what the stream meets: a tube with both
+3. A member that is thin, and the narrowest gap there is, are given finer cells of their own: `cells_across` of them
+   across it, over `thin_levels` more halvings at most. The gap may be over the ground, between two members, within one, or
+   to what stands beside the object; the cells in it are laid along the object's side of it, as deep as it is wide, and
+   what stands beside keeps its own everywhere else. What is thin is what the stream meets: a tube with both
    ends closed is as thick as it is wide, and the hollow in it is no part of the mesh.
 4. `simpleFoam` solves the averaged equations, with k-omega SST and wall functions; laminar where the Reynolds number
    over the reference length is under 2000. The first fifth of the iterations is first order, since a solve begun at
    full accuracy can grow without end.
 5. The force is the pressure and the friction on the object's own faces, added up here from the fields. No function
    object is used: Debian's OpenFOAM, which the image has, stops on any with `error in IOstream "sha1"`. It is looked at
-   forty times over the iterations. One that has stayed within half a percent for eight looks stands still, and is the
-   answer; of any other the mean over the second half of the iterations is.
+   forty times over the iterations, and so are its moment and, of an assembly, the force and the moment on each member. When
+   every one of them has stayed within half a percent for eight looks the flow stands still, and that is the answer; of any
+   other the mean over the second half of the iterations is.
 
 A member wholly inside others is in no stream: it bears nothing, and a note says so. Where two members meet there is an
 edge that is neither's: its places are kept on both, but it is not drawn as a line first, as an object's own edges are. It
@@ -283,15 +286,22 @@ A finding, with no `limit`: it fails the scenario whatever its `validation:` say
 
 | It is said when | |
 | --- | --- |
-| the force has not settled | its mean over the second half of the iterations moved by more than `settled` of itself, or it swung by more than twice that about its mean |
+| the force or the moment has not settled | its mean over the second half of the iterations moved by more than `settled` of itself, or it swung by more than twice that about its mean. A force that is less than 2 % of what the stream presses on the object's shadow with is held against that 2 % instead, and a moment against as much at the end of an arm as long as the object |
 | the equations are not solved | the pressure's residual is over `settled_residual` |
 | the mesh is too coarse for the object | fewer than `cells_across` cells across its thinnest member or its narrowest gap |
 | the mesh is too coarse at the wall | on more than `wall_share` of the surface the first cell is past where a wall function is one: 300 wall units, or a fifth of a boundary layer |
 | the ground is rougher than its cells | a `profile` whose roughness length is no less than how high the lowest cells on the ground stand |
 | the answer is the mesh's | a mesh twice as coarse gives a force more than `mesh_sensitivity` away |
-| the fluid is squeezed | a gas past 0.3 of the speed of sound in it |
+| the fluid is squeezed | a gas past 0.3 of the speed of sound in it, where it goes fastest: with a `profile`, at the top of what stands in it |
 
 What fills more than 5 % of the box is refused.
+
+**What a member bears is held to the same, and only warned of.** A member's load is settled to within `settled` of itself, or
+of a tenth of what the whole object bears, whichever is more. One that is not is named in a warning, with how far off it is,
+and the scenario stands or falls by what is said of the whole object: a chair does not go over because the wind behind one
+of its legs comes and goes. The member says it as well, where its load is read: `bodies["leg"]["unsettled"]` is
+`{"force": 0.14}`, the larger of how far that moved and how far it swung, and is not there where all of it settled.
+Look there before a stress analysis is given that load with `from:`.
 
 `quality` has the numbers behind them: `cells`, `cell_size` (mm, at the object), `iterations`, `residual`, `blockage` (%),
 `force_drift` and `force_swing` (of the force), `y_plus`, `beyond_wall_function` (%) and `mesh_sensitivity` (%).
@@ -378,9 +388,9 @@ Of a flow around an object, whose fluid is its scene's:
 | `wall_share` | 0.25 | how much of the surface may have its first cell past where a wall function is one |
 | `mesh_study` | true | solve on a mesh twice as coarse as well, and say how far the force moved |
 | `mesh_sensitivity` | 0.10 | how far it may, over the force |
-| `iterations_around` | 1000 | iterations it is solved for, unless its force stands still first |
+| `iterations_around` | 1000 | iterations it is solved for, unless every load of it stands still first |
 | `residual` | 1e-6 | initial residual below which it has |
-| `settled` | 0.05 | how far the mean force may still move, over the force; it may swing by twice that |
+| `settled` | 0.05 | how far the mean of the force and of the moment may still move, over itself; it may swing by twice that. What a member bears is warned of past it |
 | `settled_residual` | 0.01 | what the pressure's residual has to be under, where it has not settled |
 | `turbulence_intensity` | 0.01 | the gusts too small to see that the stream comes in with, over its speed; more than nought |
 

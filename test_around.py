@@ -210,6 +210,38 @@ def test_thin_members_have_cells_of_their_own_and_too_few_are_told():
     assert what == "the gap of 10 mm between the object and the ground" and cells == pytest.approx(2.0)
 
 
+def test_a_gap_that_is_not_over_the_ground_has_cells_of_its_own_too(tmp_path):
+    names = {"body0": "door", "body1": "frame", "surroundings": "what stands beside it"}
+    parts = {"body0": triangles((0, 0, 0), (400, 400, 400)), "body1": triangles((410, 0, 0), (810, 400, 400))}
+    survey = mesh.Survey(parts, {}, None)
+    box_ = boxed([0, 0, 0], [0.81, 0.4, 0.4], mesh_size=0.05)
+    assert box_.cell(box_.level) == pytest.approx(0.0405)
+    box_.resolve(survey, 3, 4)
+    one = survey.gap[1][0]
+    assert box_.narrow == (one, pytest.approx(0.010), box_.level + 4) and box_.under is None
+    assert box_.cell(box_.levels[one]) == pytest.approx(0.0405 / 16) and box_.unresolved(survey, 3, names) == []
+    # The other side of it keeps its own cells, but for those that are in the gap.
+    assert box_.levels[({"body0", "body1"} - {one}).pop()] == box_.level
+    mesh.write_dictionaries(str(tmp_path), box_, {"body0": "body0.stl", "body1": "body1.stl"})
+    with open(tmp_path / "system" / "snappyHexMeshDict") as f:
+        written = f.read()
+    assert "%s { mode distance; levels ((0.01 %d)); }" % (one, box_.level + 4) in written
+    # No further than it is allowed to go, and then it is said.
+    box_.resolve(survey, 3, 1)
+    ((what, cells),) = box_.unresolved(survey, 3, names)
+    assert "the gap of 10 mm between" in what and cells == pytest.approx(0.01 / 0.02025)
+    # A house beside it stays as coarse as it is.
+    survey = mesh.Survey({"body0": parts["body0"]}, {"surroundings": parts["body1"]}, None)
+    box_ = boxed([0, 0, 0], [0.4, 0.4, 0.4], ([0, 0, 0], [0.81, 0.4, 0.4]), mesh_size=0.05)
+    box_.resolve(survey, 3, 4)
+    assert box_.narrow[0] == "body0" and "surroundings" not in box_.levels
+    # And a gap no narrower than the cells there are leaves everything as it is.
+    wide = mesh.Survey({"body0": parts["body0"], "body1": parts["body1"] + [0.2, 0, 0]}, {}, None)
+    box_ = boxed([0, 0, 0], [1.01, 0.4, 0.4], mesh_size=0.05)
+    box_.resolve(wide, 3, 4)
+    assert box_.narrow is None and set(box_.levels.values()) == {box_.level}
+
+
 def test_a_member_inside_the_others_is_found_to_be():
     parts = {"body0": triangles((0, 0, 0), (100, 100, 100)), "body1": triangles((20, 20, 20), (80, 80, 80))}
     assert mesh.Survey(parts, {}, None).hidden == ["body1"]
@@ -230,6 +262,43 @@ def test_a_force_is_settled_by_itself_and_not_by_what_the_stream_presses_with():
     assert moved == pytest.approx(0.002 / 0.2)
 
 
+def test_every_load_that_is_reported_is_held_to_standing_still_and_not_their_sum_alone():
+    def by_whose(*args):
+        return {(whose, which): (moved, swing) for whose, which, moved, swing in around.swings(*args)}
+
+    looks = np.arange(20)
+    # Two members that push each other apart, harder and harder: together they are pushed with 10 N, and stand still.
+    apart = np.stack([5.0 + 0.2 * looks, 5.0 - 0.2 * looks], axis=1)[:, :, None] * [1.0, 0.0, 0.0]
+    none = np.zeros((20, 2, 3))
+    found = by_whose(apart, none, ["seat", "back"], 10.0, 1.0)
+    assert found[None, "force"] == (0.0, 0.0) and found[None, "moment"] == (0.0, 0.0)
+    assert found["seat", "force"][0] == pytest.approx(2.0 / 6.9) and found["back", "moment"] == (0.0, 0.0)
+    # A push that wanders over the object is a moment that moves under a force that does not.
+    even, wanders = np.full((20, 1, 3), [10.0, 0.0, 0.0]), (0.1 * looks)[:, None, None] * [0.0, 1.0, 0.0]
+    found = by_whose(even, wanders, ["all"], 10.0, 1.0)
+    # What there is one member of is said once.
+    assert list(found) == [(None, "force"), (None, "moment")]
+    assert found[None, "force"] == (0.0, 0.0) and found[None, "moment"][0] == pytest.approx(1.0 / 0.95)
+    # Next to no moment is held against the stream's pressing at the end of an arm as long as the object, as is a force.
+    found = by_whose(even, 1e-3 * wanders, ["all"], 10.0, 2.0)
+    assert found[None, "moment"][0] == pytest.approx(1e-3 / (0.02 * 10.0 * 2.0))
+
+
+def test_what_a_member_bears_is_held_against_no_less_than_a_tenth_of_the_whole():
+    """A foot of a chair that swings by most of the 0.2 N it bears, under a seat that bears 95."""
+    swing = 0.2 + 0.15 * (-1.0) ** np.arange(20)
+    pushed = np.stack([np.full(20, 95.0), swing], axis=1)[:, :, None] * [1.0, 0.0, 0.0]
+    found = around.swings(pushed, 0.3 * pushed, ["seat", "foot"], 70.0, 1.0)
+    by = {(whose, which): off for whose, which, _moved, off in found}
+    assert by["foot", "force"] == pytest.approx(0.15 / 9.52) and by["foot", "moment"] == pytest.approx(0.15 / 9.52)
+    # One that bears more than that is held against itself, and the whole against itself alone.
+    pushed[:, 1] *= 100
+    by = {
+        (whose, which): off for whose, which, _moved, off in around.swings(pushed, pushed, ["seat", "foot"], 70.0, 1.0)
+    }
+    assert by["foot", "force"] == pytest.approx(0.75) and by[None, "force"] == pytest.approx(15.0 / 115.0)
+
+
 def judged(asked_, **found):
     """The findings of an answer that was not solved for."""
     answer = around.Answer.__new__(around.Answer)
@@ -238,8 +307,7 @@ def judged(asked_, **found):
         "still": False,
         "window": 500,
         "pushed": [0] * 20,
-        "moved": 0.0,
-        "swing": 0.0,
+        "loads": [(None, "force", 0.0, 0.0), (None, "moment", 0.0, 0.0)],
         "residual": 1e-4,
         "time": "1000",
     }
@@ -252,8 +320,18 @@ def test_what_cannot_be_relied_on_is_a_finding_no_validation_stands_in_for():
     case = around.Case(asked(box((0, 0, 0), (100, 100, 100)), ground="fixed"))
     assert judged(case)[0] == []
     for found, said in (
-        ({"moved": 0.06}, "its mean still moved by 6.0 % of it"),
-        ({"swing": 0.11}, "it swung by 11.0 % about that, with 10.0 % allowed"),
+        (
+            {"loads": [(None, "force", 0.06, 0.0)]},
+            "The force did not settle: over the last 500 iterations its mean still moved ",
+        ),
+        ({"loads": [(None, "force", 0.06, 0.0)]}, "by 6.0 % of it"),
+        ({"loads": [(None, "force", 0.0, 0.11)]}, "it swung by 11.0 % about that, with 10.0 % allowed. Raise"),
+        ({"loads": [(None, "force", 0.0, 0.0), (None, "moment", 0.06, 0.0)]}, "The moment did not settle"),
+        # The worse of the two first.
+        (
+            {"loads": [(None, "force", 0.06, 0.0), (None, "moment", 0.0, 0.3)]},
+            "with 10.0 % allowed; nor did the force. Raise",
+        ),
         ({"pushed": [0]}, "looked at 1 time"),
         ({"residual": 0.02}, "the pressure's residual was still 0.02"),
     ):
@@ -261,8 +339,30 @@ def test_what_cannot_be_relied_on_is_a_finding_no_validation_stands_in_for():
         assert said in message, message
         # One that came to stand still has settled, however it got there.
         assert judged(case, **{**found, "still": True})[0] == []
-    ((finding),) = around.Answer.untrusted(judged(case, moved=1.0)[1], case)
+    ((finding),) = around.Answer.untrusted(judged(case, loads=[(None, "force", 1.0, 0.0)])[1], case)
     assert finding["severity"] == "error" and "limit" not in finding
+
+
+def test_what_a_member_bears_that_did_not_settle_is_warned_of_and_fails_nothing():
+    case = around.Case(asked(box((0, 0, 0), (100, 100, 100)), ground="fixed"))
+    calm = [(None, "force", 0.0, 0.0), (None, "moment", 0.01, 0.0)]
+    messages, answer = judged(case, loads=calm + [("seat", "force", 0.14, 0.11), ("seat", "moment", 0.01, 0.3)])
+    assert messages == []
+    # Found beside the numbers by whoever reads those, and said to whoever reads the log: the worst first.
+    found, (said,) = answer.restless(case)
+    assert found == {"seat": {"moment": 0.3, "force": 0.14}}
+    assert (
+        "iterations the moment on 'seat' moved by 1.0 % and swung by 30.0 %; the force on 'seat' moved by 14.0 %"
+        in said
+    )
+    assert "with 5.0 % and 10.0 % allowed" in said
+    # Many are not all named, and all of them are there to be read.
+    found, (said,) = judged(case, loads=calm + [("m%d" % k, "force", 0.2, 0.0) for k in range(7)])[1].restless(case)
+    assert len(found) == 7 and "'m3'" in said and "'m4'" not in said and "; and 3 more, which 'bodies' has" in said
+    # None of a flow that stood still, of one that nothing is known of, or of one whose members had settled.
+    for calmer in ({"still": True}, {"pushed": [0]}, {"loads": calm + [("seat", "force", 0.04, 0.09)]}):
+        loads = {"loads": calm + [("seat", "force", 0.14, 0.11)], **calmer}
+        assert judged(case, **loads)[1].restless(case) == ({}, [])
 
 
 def test_a_mesh_too_coarse_for_a_thin_object_or_for_a_wall_function_is_told():
@@ -292,6 +392,22 @@ def test_how_fast_a_gas_is_beside_sound():
     water = asked(shape, speed=10.0)
     water["world"]["medium"] = {"material": "//:water", "density": 998.0, "viscosity": 1e-3}
     assert around.Case(water).mach is None
+    # A wind that is slower near the ground is faster over the height it is stated at: at the top of a tower of 100 m
+    # it is ln(100 / 0.03) / ln(10 / 0.03) times what it is at 10.
+    tower = box((-1000, -1000, 0), (1000, 1000, 100000))
+    windy = asked(tower, speed=80.0, ground="fixed")
+    even = around.Case(windy)
+    windy["world"]["medium"]["profile"] = {"height": 10000.0, "roughness": 30.0}
+    case = around.Case(windy)
+    assert even.mach == pytest.approx(80 / 340, abs=0.002) and even.mach < around.MACH
+    assert case.mach == pytest.approx(even.mach * math.log(100 / 0.03) / math.log(10 / 0.03), rel=0.01)
+    assert case.mach > around.MACH
+    # And what tells a turbulent flow, and how far a wall function reaches, is the speed that is stated.
+    assert case.fast == even.fast == 80.0
+    # Under that height it is slower, and the stated speed is what counts.
+    low = asked(box((0, 0, 0), (1000, 1000, 1000)), speed=80.0, ground="fixed")
+    low["world"]["medium"]["profile"] = {"height": 10000.0, "roughness": 30.0}
+    assert around.Case(low).mach == pytest.approx(even.mach)
 
 
 def test_a_surface_is_written_as_one_named_solid(tmp_path):
@@ -474,6 +590,60 @@ def test_how_much_of_the_answer_is_the_mesh_s_is_told_when_it_is_asked(solve):
     assert all("limit" not in each for each in strict["findings"])
 
 
+def test_a_solve_goes_on_until_every_load_of_it_stands_still(solve, monkeypatch):
+    pair = assembly(box((-50, -50, -50), (0, 50, 50)), box((0, -50, -50), (50, 50, 50)))
+    request = asked(pair, bodies=["front", "back"], iterations_around=80, settled_residual=1.0)
+    looked = []
+
+    def stands(*loads):
+        def swings(pushed, turned, members, pressing, size):
+            looked.append((pushed.shape, turned.shape, members, size))
+            return [(whose, which, 0.0, swing) for whose, which, swing in loads]
+
+        return swings
+
+    monkeypatch.setattr(around, "swings", stands((None, "force", 0.0), ("back", "force", 0.0)))
+    answer, _ = solve(request)
+    # As soon as there are enough looks at it.
+    first = answer["quality"]["iterations"]
+    assert first < 80 and looked[0] == (
+        (around.LOOKS, 2, 3),
+        (around.LOOKS, 2, 3),
+        ["front", "back"],
+        pytest.approx(0.1),
+    )
+    monkeypatch.setattr(around, "swings", stands((None, "force", 0.0), ("back", "force", 0.2)))
+    answer, _ = solve(request)
+    assert answer["quality"]["iterations"] == 80
+    assert not any("did not settle" in each["message"] for each in answer["findings"])
+    assert ["the force on 'back' moved by 0.0 % and swung by 20.0 %" in each for each in answer["warnings"]] == [True]
+    bodies = answer["measurements"]["bodies"]
+    assert bodies["back"]["unsettled"] == {"force": 0.2} and "unsettled" not in bodies["front"]
+
+
+def test_a_gap_is_really_meshed_as_finely_as_it_is_said_to_be(solve, monkeypatch):
+    cells, before = [], around.Walls.__init__
+
+    def kept(walls, case, bodies):
+        before(walls, case, bodies)
+        cells.append(walls.centres)
+
+    monkeypatch.setattr(around.Walls, "__init__", kept)
+    pair = assembly(box((0, 0, 0), (100, 100, 100)), box((0, 110, 0), (100, 210, 100)))
+    for finer in (0, 2):
+        solve(
+            asked(
+                pair, bodies=["one", "other"], mesh_size=0.05, iterations_around=10, cells_across=3, thin_levels=finer
+            )
+        )
+    # The middle of the gap, 10 mm of it: how many cells there are to a square of it, one behind another.
+    coarse, fine = (
+        len(each[(abs(each - [0.05, 0.105, 0.05]) < [0.02, 0.005, 0.02]).all(axis=1)]) * size**2 / 0.04**2
+        for each, size in zip(cells, (0.084 / 2**3, 0.084 / 2**5))
+    )
+    assert coarse < 3 <= fine, (coarse, fine)
+
+
 def test_a_stream_with_no_turbulence_at_all_is_refused_and_not_said_to_grow(solve):
     with pytest.raises(support.ToolFailed, match="state a 'turbulence_intensity' over 0"):
         solve(asked(box((-50, -50, -50), (50, 50, 50)), turbulence_intensity=0))
@@ -637,6 +807,20 @@ def test_a_rotor_is_given_cells_of_its_own_and_room_for_its_own_size():
     assert drawn.base == pytest.approx(mesh.WORLD_CELL * 0.254)
     # The fastest there is, where the stream stands still: twice what goes through the rotor, behind it.
     assert case.fast == pytest.approx(2.0 * HOVER) and case.pressing == pytest.approx(THRUST)
+
+
+def test_a_rotor_past_the_body_gives_every_point_of_a_sweep_the_same_cells():
+    """Two of them on the ends of an arm, which is as long whichever way the stream comes."""
+    bases = set()
+    for yaw in (0, 30, 45, 90):
+        turn = math.radians(yaw)
+        request = asked(box((-300, -20, -20), (300, 20, 0)), (math.cos(turn), math.sin(turn), 0.0))
+        request["boundary"] = [rotor((-300.0, 0.0, 20.0)), rotor((300.0, 0.0, 20.0))]
+        case = around.Case(request)
+        bases.add(round(case.box(0.05).base, 9))
+        # In the box of what is meshed they are where the stream has them.
+        assert case.everything[1][0] >= 0.3 * math.cos(turn) + 0.127 - 1e-9
+    assert bases == {round(mesh.WORLD_CELL * 0.854, 9)}
 
 
 def test_a_rotor_whose_sweep_is_not_known_is_refused():

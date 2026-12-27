@@ -400,17 +400,19 @@ def face_area(points, face):
     return 0.5 * (sx * sx + sy * sy + sz * sz) ** 0.5
 
 
-def developed_profile(case, name):
+def developed_profile(case, name, mesh=None):
     """How fast a slow flow goes through each face of a patch, over its mean: that of a long duct of the patch's shape.
 
     Far down a straight duct the flow is laminar and no longer changes, and what it does over a cross-section has one
     answer whatever the fluid is: its second derivatives add up to the same everywhere, and it stands still at the rim.
     That is solved here on the patch's own faces, each with its neighbours over the edges they share, so it is a
     parabola in a round bore and what it should be in any other. The mean, by area, is 1.
+    `mesh` is its points and its faces, for a caller that asks about more than one patch of it.
     """
     import numpy as np
 
-    points, faces = np.asarray(read_points(case)), read_faces(case)
+    points, faces = mesh or (read_points(case), read_faces(case))
+    points = np.asarray(points)
     start, count = read_boundary(case).get(name, (None, 0, 0))[1:]
     if not count:
         raise support.ToolFailed("The mesh has nothing of the inlet '%s'" % name)
