@@ -1,0 +1,98 @@
+# What this package's tests check: the readers of OpenFOAM's ASCII output, the
+# case writer, the measurements, the verdicts, what a run keeps and the result
+# it hands PartCAD as values -- and the example's pipe solved end to end, its
+# flow rate against Hagen-Poiseuille and its record read back with PartCAD's
+# own reader.
+#
+# They run INSIDE the image this package builds - the one `partcad.yaml` pins,
+# `<tag>-amd64` as PartCAD pulls it, and built here from the Dockerfile where a
+# change to the image means it is not published yet - so the solver the
+# end-to-end tests run is the one a run of PartCAD's runs, and they run rather
+# than skip: `PC_REQUIRE_SOLVER`, set for this run alone, makes one that would
+# skip for want of the solver, gmsh or build123d fail instead, saying which
+# (`conftest.py`) - an image without its solver must not pass as one whose
+# tests were merely skipped. `image.yml` builds and publishes that image; this
+# tests in it.
+#
+# PartCAD's half of a run -- its verdicts, its record writer and the result
+# record (`cae_support`, `record` and `cae_result`, in its wrappers) -- is read
+# from a checkout of PartCAD, `devel` unless the repository variable
+# `PARTCAD_REF` names another ref: a change there that moves the contract fails
+# here before it is released. So are the versions of the CAD kernel its
+# sandboxes pin (`sandbox_versions.py`), which a part the tests build is built
+# with. A test that needs the result record skips, with
+# one reason, on a PartCAD without it; the job's summary says how many ran
+# against the record, and the job fails if none did while the PartCAD it read
+# has the record (`conftest.py`).
+name: Test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  schedule:
+    - cron: "0 5 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/partcad/partcad-cae-openfoam
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  pytest:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: PartCAD's wrappers
+        uses: actions/checkout@v5
+        with:
+          repository: partcad/partcad
+          ref: ${{ vars.PARTCAD_REF || 'devel' }}
+          path: partcad
+          sparse-checkout: src/partcad
+
+      - name: The image this package pins, to test in
+        id: image
+        env:
+          PYTHON_VERSION: ${{ env.PYTHON_VERSION }}
+        run: |
+          set -e
+          PINNED="${IMAGE}:$(./image-tag.sh)-amd64"
+          if docker pull "${PINNED}"; then
+            echo "Testing in ${PINNED}, as published."
+          else
+            echo "${PINNED} is not published (this changes the image): building it here to test in."
+            docker build --build-arg "PYTHON_VERSION=${PYTHON_VERSION}" --build-arg ARCH=amd64 --tag "${PINNED}" .
+          fi
+          echo "IMAGE=${PINNED}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run the tests in it
+        env:
+          PINNED: ${{ steps.image.outputs.IMAGE }}
+          PYTHON_VERSION: ${{ env.PYTHON_VERSION }}
+        run: |
+          set +e
+          # As root, so that what the tests need beside the solver can be put
+          # into the image's interpreter for this run alone: pytest, what they
+          # read the declaration with, numpy, and build123d for the pipe the end-to-end run solves. And the Python version
+          # `image-tag.sh` hashes, which the image sets to its own full one.
+          docker run --rm --user root \
+            --volume "${PWD}:/work" --workdir /work \
+            --env PARTCAD_WRAPPERS=/work/partcad/src/partcad/wrappers \
+            --env PC_REQUIRE_SOLVER=1 \
+            --env GITHUB_STEP_SUMMARY=/work/.test-summary.md \
+            --env PYTHON_VERSION="${PYTHON_VERSION}" \
+            --entrypoint /bin/sh "${PINNED}" -c \
+            'python3 -m pip install --quiet --root-user-action=ignore pytest pyyaml numpy $(python3 -c "import runpy; v = runpy.run_path(\"partcad/src/partcad/sandbox_versions.py\"); print(v[\"BUILD123D\"], v[\"OCP\"])") && python3 -m pytest -v -rs test_openfoam.py'
+          STATUS=$?
+          cat .test-summary.md >> "${GITHUB_STEP_SUMMARY}" 2>/dev/null
+          exit "${STATUS}"
