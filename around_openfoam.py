@@ -660,6 +660,17 @@ def _trust(message):
     return {"severity": "error", "message": message}
 
 
+def _share(request, key, default, what):
+    """One of a request's limits as a number that is nought or more, or a refusal that says what it is."""
+    try:
+        value = float(request.get(key, default))
+    except (TypeError, ValueError):
+        value = math.nan
+    if not value >= 0:
+        raise support.ToolFailed("'%s' is %r: it is %s, such as %g" % (key, request[key], what, default))
+    return value
+
+
 class Case:
     """One point of a scenario, in the stream's own axes and in metres: what is in the flow, and what it is asked."""
 
@@ -669,15 +680,11 @@ class Case:
 
         self.request = request
         # Read before anything is solved: what is no such number was found out after it.
-        try:
-            self.settled = float(request.get("settled", 0.05))
-        except (TypeError, ValueError):
-            self.settled = math.nan
-        if not self.settled >= 0:
-            raise support.ToolFailed(
-                "'settled' is %r: it is how far a load may still move, as a part of it, such as 0.05"
-                % (request["settled"],)
-            )
+        self.settled = _share(request, "settled", 0.05, "how far a load may still move, as a part of it")
+        self.solved = _share(request, "settled_residual", 0.01, "what the pressure's residual has to be under")
+        self.wall_share = _share(
+            request, "wall_share", 0.25, "how much of the object may have cells too thick for a wall"
+        )
         world, stream = request["world"], request["stream"]
         medium = world["medium"]
         self.density, viscosity = float(medium["density"]), medium.get("viscosity")
@@ -812,7 +819,7 @@ class Answer:
         self.walls = walls = Walls(case, self.met)
         self.members = [asked.names[name] for name in self.met] if asked.members else []
         density, count = asked.density, len(self.met)
-        allowed = float(asked.request.get("settled_residual", 0.01))
+        allowed = asked.solved
         times, pushed, turned, pressures = [], [], [], []
         for time, residual, still in _solve(case, iterations):
             pressure, force = walls.load(case, time, asked.nu, asked.turbulent)
@@ -912,7 +919,7 @@ class Answer:
                         )
                     )
                 )
-            allowed = float(request.get("settled_residual", 0.01))
+            allowed = asked.solved
             if self.residual is not None and self.residual > allowed:
                 findings.append(
                     _trust(
@@ -939,7 +946,7 @@ class Answer:
             )
         if self.wall is not None:
             beyond = self.beyond(asked)
-            most = float(request.get("wall_share", 0.25))
+            most = asked.wall_share
             if beyond > most:
                 findings.append(
                     _trust(

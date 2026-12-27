@@ -378,10 +378,11 @@ def test_nothing_may_move_where_that_is_what_is_asked_for():
     assert answer.restless(case)[0] == {"leg": {"force": 1e-6}}
 
 
+@pytest.mark.parametrize("key", ["settled", "settled_residual", "wall_share"])
 @pytest.mark.parametrize("stated", ["fast", None, -0.05, math.nan])
-def test_what_is_no_part_of_a_load_is_refused_before_anything_is_solved(stated):
-    with pytest.raises(support.ToolFailed, match="'settled' is .*: it is how far a load may still move"):
-        around.Case(asked(box((0, 0, 0), (100, 100, 100)), settled=stated))
+def test_a_limit_that_is_none_is_refused_before_anything_is_solved(key, stated):
+    with pytest.raises(support.ToolFailed, match="'%s' is .*: it is .*, such as 0" % key):
+        around.Case(asked(box((0, 0, 0), (100, 100, 100)), **{key: stated}))
 
 
 @pytest.mark.parametrize(
