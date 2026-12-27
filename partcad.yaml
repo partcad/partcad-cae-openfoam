@@ -6,9 +6,10 @@
 #
 # A `cae:` file type differs from an export or a render in three ways:
 #
-#   * `extension:` is required. Which model format an analysis writes is the
-#     implementation's decision; this one writes binary glTF, because the result
-#     is a 3D field and glTF is what the Digital Thread turns and zooms.
+#   * `extension:` is required. Which model format an analysis hands back is the
+#     implementation's decision; this one's is binary glTF, because the result
+#     is a 3D field and glTF is what the Digital Thread turns and zooms. PartCAD
+#     writes it, coloured, from the result the script hands over as values.
 #   * The implementation is handed the part's boundary conditions: `analysis`,
 #     the `cfd:` keys (`load` in newtons, `outlet`, `fix`), and `boundary` -- the
 #     ports each condition landed on, with the faces of the part each covers.
@@ -19,6 +20,15 @@
 #     README's "What `cfd` measures").
 
 name: //pub/feature/cae/openfoam
+# The release whose sandbox has what these scripts import from PartCAD
+# ('cae_support'): the record writer and the result record, the one conversion
+# of a run's limits, and the shared verdicts - what each run keeps, and how its
+# numbers are judged (see 'keeps:' below). That is the release PartCAD's change
+# is merged as, and the number is set when PartCAD's change is released, as the
+# last step. Until then it is a floor a checkout of that change satisfies (one
+# with changes counts as the release after its version); 0.10.96 itself was
+# published without them.
+partcad: ">=0.10.96"
 desc: |
   Steady, incompressible flow analysis, by
   [OpenFOAM](https://www.openfoam.com/): laminar through a part, and averaged
@@ -27,8 +37,9 @@ desc: |
   Through a part, the part is the fluid volume. Its inlets are driven by a pressure (the `load:`
   of the port over the area its sketch covers), its outlets are held at the
   reference pressure, and every other surface is a no-slip wall. The result is
-  the boundary coloured by pressure, and the flow rate, speeds, pressure drop
-  and Reynolds number as measurements.
+  the velocity and the pressure on the part's boundary, cell by cell, as values
+  PartCAD colours; the flow rate, speeds, pressure drop and Reynolds number as
+  measurements; and the OpenFOAM case itself, kept for `pc cae export`.
 
   Around a part or an assembly (`domain: around`), it answers with the force and
   the moment the stream puts on it, and on each member of an assembly, and with
@@ -48,11 +59,12 @@ pythonRequirements:
 
 cae:
   cfd:
-    desc: Steady incompressible flow through a part, laminar, or around an object, averaged. Coloured by pressure.
+    desc: Steady incompressible flow through a part, laminar, or around an object, averaged - what it does at the surface, cell by cell - plus findings.
+    nickname: OpenFOAM
     path: cfd_openfoam.py
     extension: glb
-    # The surface and its pressure as values, which PartCAD colours - and as a
-    # model coloured here, on a PartCAD from before it did.
+    # It hands PartCAD its result as values ('result.glb'), which PartCAD colours: the range a
+    # picture is drawn over is the picture's, and 'scale_to_allowable' no parameter of it.
     result: values
     # What a scenario may state of a flow around an object, besides the stream: a
     # sweep of it, a ground that moves with it, a wind that is slower near the ground
@@ -70,6 +82,18 @@ cae:
     # flow around something is solved on two meshes, and half a million cells
     # take an hour on a machine with something else to do.
     timeout: 7200
+
+    # What a run keeps of what OpenFOAM read and wrote, by type, for
+    # 'pc cae export -t <type>': each exactly as the run left it, rather than
+    # deleted with its temporary directory. Declared here so that an export
+    # knows which types it can ask for before anything runs; the script keeps
+    # both, before the case goes ('openfoam_common.keep'). The case is a
+    # directory, kept whole and handed out as one. Of a flow around an object
+    # neither is kept: gmsh made no mesh of it, and its case is gigabytes for
+    # every side the stream is asked from. An export then says so.
+    keeps:
+      case: {directory: true, desc: "The OpenFOAM case simpleFoam solved, whole: its dictionaries, the polyhedral mesh, every field it wrote and each application's log"}
+      msh: {desc: "The tetrahedral mesh gmsh made of the part, each condition's surfaces a named group, as gmshToFoam read it"}
 
     # Every field below is a parameter of this implementation, handed to the
     # script as it stands. A package re-tunes any of them in a `cae:` section of
@@ -146,5 +170,12 @@ cae:
     # too fast to be laminar: a speed past which the geometry is not doing what
     # it was meant to (m/s), and, when set, a flow rate the part has to reach
     # (m^3/s).
+    #
+    # `max_velocity` is also the limit the result carries on its velocity, with
+    # the peak speed it was judged by. What the colours of a picture stand for
+    # is the picture's to say, not this implementation's:
+    # 'pc cae render --field velocity --range allowable' draws red at it. (Four
+    # FEA packages took a 'scale_to_allowable' that made that range part of
+    # the key of a run; this one never did, and none does now.)
     max_velocity: 50.0
     # min_flow_rate: 1.0e-6

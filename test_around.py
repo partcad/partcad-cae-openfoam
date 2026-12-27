@@ -12,6 +12,7 @@ behind something is sheltered - and to a published drag coefficient, loosely. Wh
 finer mesh gives is in README.md.
 """
 
+import json
 import math
 import os
 
@@ -23,6 +24,7 @@ flow_shape = pytest.importorskip("flow_shape", reason="needs a partcad with wrap
 
 import around_mesh as mesh  # noqa: E402
 import around_openfoam as around  # noqa: E402
+import cfd_openfoam  # noqa: E402
 import openfoam_common as foam  # noqa: E402
 
 AIR = {"material": "//:air", "density": 1.225, "viscosity": 1.81e-5}
@@ -870,3 +872,24 @@ def test_a_rotor_whose_sweep_is_not_known_is_refused():
     nothing = {**rotor(), "area": 0.0}
     with pytest.raises(support.ToolFailed, match="could not be read off its port"):
         around.Case(under_a_rotor(0.0, on=nothing))
+
+
+@pytest.mark.record
+def test_what_is_worked_out_around_an_object_is_handed_over_as_values(tmp_path):
+    """The surface and its pressure, a value a triangle, as PartCAD reads them back - and no case beside them."""
+    import cae_result
+
+    points = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]])
+    record = tmp_path / "record"
+    corners, pressure = np.array([[0, 1, 2], [0, 2, 3]]), np.array([60.0, -25.0])
+    cfd_openfoam._hand_over({"record": str(record)}, points, corners, pressure)
+    loaded = cae_result.load((record / "result.glb").read_bytes())
+    assert not loaded.problems and loaded.default == {"field": "pressure", "range": "auto"}
+    assert {name: (each["unit"], each["location"]) for name, each in loaded.fields.items()} == {
+        "pressure": ("Pa", "face")
+    }
+    assert sorted(cae_result.scalars(loaded, "pressure", 0)) == [-25.0, 60.0]
+    assert not json.loads((record / "record.json").read_text()).get("kept")
+    # With nowhere to put them it is refused, as the result of a flow through a part is.
+    with pytest.raises(support.ToolFailed, match="no record to write its result into"):
+        cfd_openfoam._hand_over({}, points, corners, pressure)
