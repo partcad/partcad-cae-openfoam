@@ -76,9 +76,10 @@ FEWEST = 5
 # for any longer.
 STILL, LOOKS = 0.005, 8
 # The solver itself takes a flow to stand still once its residuals are under what is asked for, and then no load is looked
-# at over time. So it is asked for no more than this, and what is looser leaves it to the loads. Of a flow round a blade every
-# load was within 0.01 % of where it ended at 1.3e-5, and nothing is known of any at 0.01.
-SOLVED = 1e-4
+# at over time. So it is given no looser a one than loads were seen to stand still at, and past that it is left to the
+# loads. That is of one case: air at 10 m/s along a plate of 400 x 20 x 200 mm on the ground, on cells of 20 mm at the most,
+# whose force and moment were within 0.01 % of where they ended at a residual of 1.3e-5.
+SOLVED = 1e-5
 # How far one of them may be from their mean, in what their mean may still have moved.
 SWING = 2.0
 # How many loads of members that had not settled a warning names.

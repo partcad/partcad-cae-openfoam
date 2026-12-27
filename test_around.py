@@ -385,9 +385,7 @@ def test_a_limit_that_is_none_is_refused_before_anything_is_solved(key, stated):
         around.Case(asked(box((0, 0, 0), (100, 100, 100)), **{key: stated}))
 
 
-@pytest.mark.parametrize(
-    "stated, given", [({}, "1e-06"), ({"residual": 1e-5}, "1e-05"), ({"residual": 0.01}, "0.0001")]
-)
+@pytest.mark.parametrize("stated, given", [({}, "1e-06"), ({"residual": 1e-7}, "1e-07"), ({"residual": 0.01}, "1e-05")])
 def test_the_solver_says_that_a_flow_stands_still_by_no_loose_residual(tmp_path, stated, given):
     around._write_solver(str(tmp_path), stated, 10.0, 1.5e-5, ["object"], None, True)
     with open(tmp_path / "system" / "fvSolution") as f:
@@ -655,15 +653,15 @@ def test_a_loose_residual_leaves_it_to_the_loads_to_stand_still(solve, monkeypat
     looked, before = [], around.swings
     monkeypatch.setattr(around, "swings", lambda pushed, *more: looked.append(len(pushed)) or before(pushed, *more))
     request = asked(box((-5, -5, -5), (5, 5, 5)), speed=0.1, residual=0.5, iterations_around=200)
-    # As far as it is given to the solver, this flow gets there by itself: it is looked at once, as it stands.
-    answer, _ = solve(request)
-    assert answer["quality"]["residual"] <= around.SOLVED and looked == [1] and answer["findings"] == []
-    # And where it does not, it is looked at until its loads stand still, whatever was asked for.
-    monkeypatch.setattr(around, "SOLVED", 1e-12)
-    looked.clear()
+    # Given no more than the bound, it does not get there first: its loads are looked at until they stand still.
     answer, _ = solve(request)
     assert set(looked) == {around.LOOKS} and answer["quality"]["force_swing"] < around.STILL
     assert answer["quality"]["iterations"] < 200 and answer["findings"] == []
+    # Where the solver may say so, it does, and the flow is looked at once, as it stands.
+    monkeypatch.setattr(around, "SOLVED", 1e-3)
+    looked.clear()
+    answer, _ = solve(request)
+    assert looked == [1] and answer["quality"]["residual"] <= 1e-3 and answer["findings"] == []
 
 
 def test_a_gap_is_really_meshed_as_finely_as_it_is_said_to_be(solve, monkeypatch):

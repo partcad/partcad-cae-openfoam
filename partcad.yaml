@@ -98,7 +98,7 @@ cae:
     # The solver. `iterations` is how many SIMPLE steps it may take to settle;
     # `residual` is how small the initial residuals have to be for it to count as
     # settled. Not settling is a finding, never a quiet answer. Around an object
-    # the solver is given no looser one than 1e-4: past that it is the loads that
+    # the solver is given no looser one than 1e-5: past that it is the loads that
     # say when the flow stands still.
     iterations: 2000
     residual: 1.0e-6
