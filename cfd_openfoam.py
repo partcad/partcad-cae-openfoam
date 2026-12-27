@@ -461,8 +461,8 @@ writeInterval   %d;
 writeFormat     ascii;
 writePrecision  10;
 writeCompression off;
-runTimeModifiable false;
-""" % (iterations, iterations),
+%srunTimeModifiable false;
+""" % (iterations, iterations, foam.TIMES),
     )
     foam.write(
         case,

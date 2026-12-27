@@ -247,7 +247,7 @@ def _duct(case, cells):
 
 def test_what_comes_in_has_the_profile_of_a_long_duct(tmp_path):
     """A square one, whose fastest is 2.0963 times its mean, by the Fourier series that solves it."""
-    np = pytest.importorskip("numpy")
+    np = import_needed("numpy")
     speeds, areas, looks = foam.developed_profile(_duct(str(tmp_path), 41), "fed0")
     assert (speeds * areas).sum() == pytest.approx(1.0) and areas.sum() == pytest.approx(1.0)
     assert speeds.max() == speeds[len(speeds) // 2] == pytest.approx(2.0963, rel=0.005)
@@ -341,7 +341,7 @@ def test_a_patch_mean_weighs_each_face_by_its_area(case):
 
 def test_the_measurements_are_partcads_names_in_si():
     """Nothing converted, since OpenFOAM works in SI too -- but plain floats, whatever they were computed as."""
-    numpy = pytest.importorskip("numpy")
+    numpy = import_needed("numpy")
     area = math.pi * 0.005**2
     measured = cfd_openfoam._measurements(
         numpy.float64(1.5e-6), numpy.float64(0.04), numpy.float64(63.66), area, 900.0, 0.1

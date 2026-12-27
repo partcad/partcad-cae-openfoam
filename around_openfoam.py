@@ -231,8 +231,8 @@ purgeWrite      0;
 writeFormat     ascii;
 writePrecision  9;
 writeCompression off;
-runTimeModifiable false;
-""" % (end, every)
+%srunTimeModifiable false;
+""" % (end, every, foam.TIMES)
 
 
 SCHEMES = """
@@ -727,7 +727,9 @@ class Case:
         self.everything = every.min(axis=0), every.max(axis=0)
         self.floor = float(world["ground"]["height"]) * 1e-3 if self.ground else None
         if self.floor is not None and self.low[2] < self.floor - 1e-4:
-            raise support.ToolFailed("The object is %.3g m under the ground it stands on" % (self.floor - self.low[2]))
+            raise support.ToolFailed(
+                "The object is %s m under the ground it stands on" % support.figures(self.floor - self.low[2])
+            )
         self.length = float(request["reference"]["length"])
         self.point = turn @ (np.asarray(request["reference"]["point"], dtype=float) * 1e-3)
         # What moves it fastest: the stream, or what a rotor leaves behind it, which is twice what goes through it.
@@ -932,17 +934,18 @@ class Answer:
         for what, cells in self.box.unresolved(asked.survey, across, asked.names)[:1]:
             findings.append(
                 _trust(
-                    "The mesh is too coarse for the object: %s has %.1f cells across it, and %.3g are the fewest that "
+                    "The mesh is too coarse for the object: %s has %.1f cells across it, and %s are the fewest that "
                     "say anything of the flow there. Refine the mesh ('mesh_size'), or let it be refined further "
-                    "where the object is thin ('thin_levels')" % (what, cells, across)
+                    "where the object is thin ('thin_levels')" % (what, cells, support.figures(across))
                 )
             )
         if asked.wind is not None and not asked.wind.least and asked.wind.rough >= 0.5 * self.box.base:
             findings.append(
                 _trust(
-                    "The ground's roughness length, %.3g mm, is no less than how high the lowest cells on it stand, and "
+                    "The ground's roughness length, %s mm, is no less than how high the lowest cells on it stand, and "
                     "no wind of that law blows there: what makes such a ground rough is taller than the object. State a "
-                    "smoother one, and put what stands round the object into the scene" % (asked.wind.rough * 1e3)
+                    "smoother one, and put what stands round the object into the scene"
+                    % support.figures(asked.wind.rough * 1e3)
                 )
             )
         if self.wall is not None:
@@ -1061,14 +1064,14 @@ def analyse(request, case, hand_over):
         )
     notes = [
         (
-            "%.4g N along the stream at %.4g m/s, %s, over %d cells and %s iterations"
+            "%s N along the stream at %s m/s, %s, over %d cells and %s iterations"
             if asked.speed > 0
-            else "%.4g N, where the stream stands still and the rotors leave the fluid at %.4g m/s, %s, over %d cells and %s "
+            else "%s N, where the stream stands still and the rotors leave the fluid at %s m/s, %s, over %d cells and %s "
             "iterations"
         )
         % (
-            found.force[0] if asked.speed > 0 else float(np.linalg.norm(found.force)),
-            asked.fast if asked.speed == 0 else asked.speed,
+            support.figures(found.force[0] if asked.speed > 0 else np.linalg.norm(found.force), 4),
+            support.figures(asked.fast if asked.speed == 0 else asked.speed, 4),
             "k-omega SST" if asked.turbulent else "laminar",
             walls.cells,
             found.time,
@@ -1076,21 +1079,26 @@ def analyse(request, case, hand_over):
     ]
     if asked.disks:
         notes.append(
-            "%d rotor%s, %.4g N on the fluid in all, spread evenly over what each sweeps and with no swirl. The thrust is "
+            "%d rotor%s, %s N on the fluid in all, spread evenly over what each sweeps and with no swirl. The thrust is "
             "not in the force on the object, which is what the fluid does to its surface"
-            % (len(asked.disks), "" if len(asked.disks) == 1 else "s", sum(each.thrust for each in asked.disks))
+            % (
+                len(asked.disks),
+                "" if len(asked.disks) == 1 else "s",
+                support.figures(sum(each.thrust for each in asked.disks), 4),
+            )
         )
     if asked.wind is not None:
         notes.append(
-            "The wind is slower near the ground: %.4g m/s is %.3g m over it, and it goes at %.4g m/s at the top of the "
-            "object, over ground of a roughness length of %.3g mm%s"
+            "The wind is slower near the ground: %s m/s is %s m over it, and it goes at %s m/s at the top of the "
+            "object, over ground of a roughness length of %s mm%s"
             % (
-                asked.speed,
-                asked.wind.height,
-                asked.wind.at(asked.high[2] - asked.floor),
-                asked.wind.rough * 1e3,
+                support.figures(asked.speed, 4),
+                support.figures(asked.wind.height),
+                support.figures(asked.wind.at(asked.high[2] - asked.floor), 4),
+                support.figures(asked.wind.rough * 1e3),
                 (
-                    ", and no slower than its %.4g m/s at %.3g m" % (asked.wind.at(0.0), asked.wind.least)
+                    ", and no slower than its %s m/s at %s m"
+                    % (support.figures(asked.wind.at(0.0), 4), support.figures(asked.wind.least))
                     if asked.wind.least
                     else ""
                 ),

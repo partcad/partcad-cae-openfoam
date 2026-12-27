@@ -217,6 +217,11 @@ _HEADER = """FoamFile
 """
 
 
+# How a `controlDict` has the directory of a time named: as the iteration it is of. By itself OpenFOAM writes six digits
+# of it, and the millionth as '1e+06'.
+TIMES = "timeFormat      general;\ntimePrecision   12;\n"
+
+
 def kept_in(case):
     """Where a run's case goes: `case`, or a directory of its own under `PARTCAD_OPENFOAM_CASE`, for who looks at one.
 
@@ -730,7 +735,14 @@ def read_field(case, time, name, count):
 
 
 def times(case):
-    """The times the case has fields of, but for what it started with, in order."""
+    """The times the case has fields of, but for what it started with, in order.
+
+    One that is written with an exponent is refused rather than passed over ('TIMES'): it may well be the last, and what
+    came before it would be read in its place.
+    """
+    odd = [each for each in os.listdir(case) if re.fullmatch(r"\d+(\.\d+)?[eE][+-]?\d+", each)]
+    if odd:
+        raise support.ToolFailed("OpenFOAM wrote a time as '%s', which is not the iteration it is of" % sorted(odd)[0])
     found = [each for each in os.listdir(case) if re.fullmatch(r"\d+(\.\d+)?", each) and float(each) > 0]
     if not found:
         raise support.ToolFailed("OpenFOAM wrote no result")

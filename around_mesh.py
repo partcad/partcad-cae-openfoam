@@ -315,9 +315,10 @@ class Box:
         for name, thick in survey.thick.items():
             cells = thick / self.cell(self.levels.get(name, self.level))
             if name not in survey.hidden and cells < across * (1 - 1e-9):
-                found.append(("%s, %.3g mm thick" % (names.get(name, "the object"), thick * 1e3), cells))
+                found.append(("%s, %s mm thick" % (names.get(name, "the object"), support.figures(thick * 1e3)), cells))
         if survey.gap is not None:
             wide, (one, other), floor = survey.gap
+            apart = support.figures(wide * 1e3)
             level = self.levels.get(one, self.level)
             if floor and self.under is not None:
                 level = max(level, self.under[1])
@@ -325,9 +326,9 @@ class Box:
             if cells < across * (1 - 1e-9):
                 other = names.get(other, other)
                 if other == names.get(one, "the object"):
-                    said = "the gap of %.3g mm in %s" % (wide * 1e3, other)
+                    said = "the gap of %s mm in %s" % (apart, other)
                 else:
-                    said = "the gap of %.3g mm between %s and %s" % (wide * 1e3, names.get(one, "the object"), other)
+                    said = "the gap of %s mm between %s and %s" % (apart, names.get(one, "the object"), other)
                 found.append((said, cells))
         return sorted(found, key=lambda each: each[1])
 

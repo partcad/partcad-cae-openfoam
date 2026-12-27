@@ -18,6 +18,8 @@ import os
 
 import pytest
 
+from conftest import import_needed, missing  # noqa: E402
+
 np = pytest.importorskip("numpy")
 support = pytest.importorskip("cae_support", reason="needs a partcad with wrappers/cae_support.py")
 flow_shape = pytest.importorskip("flow_shape", reason="needs a partcad with wrappers/flow_shape.py")
@@ -31,7 +33,7 @@ AIR = {"material": "//:air", "density": 1.225, "viscosity": 1.81e-5}
 
 
 def box(low, high):
-    pytest.importorskip("OCP", reason="needs the CAD kernel PartCAD's sandboxes have")
+    import_needed("OCP")
     from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
     from OCP.gp import gp_Pnt
 
@@ -521,7 +523,7 @@ def solve(tmp_path):
     try:
         foam.find_bashrc()
     except support.ToolMissing as e:
-        pytest.skip("no OpenFOAM here: %s" % e)
+        missing("no OpenFOAM here: %s" % e)
 
     def run(request):
         surface = []
@@ -546,6 +548,18 @@ def test_a_cube_in_free_air(solve):
     # The stream stops at the middle of the face it meets.
     assert answer["measurements"]["peak_pressure"] == pytest.approx(0.5 * 1.225 * 100, rel=0.06)
     assert 0.1 < answer["quality"]["blockage"] < 5 and answer["quality"]["cells"] > 1000
+
+
+def test_the_notes_write_their_numbers_as_the_legend_does(solve):
+    """12350 N, and not 1.235e+04: 'cae_support.figures', in every one of them."""
+    cube = box((0, -1000, 0), (2000, 1000, 2000))
+    request = asked(cube, ground="fixed", speed=140.0, mesh_size=0.2, iterations_around=60)
+    request["world"]["medium"]["profile"] = dict(GRASS)
+    answer, _ = solve(request)
+    assert answer["measurements"]["force"][0] > 1e4
+    along = support.figures(answer["measurements"]["force"][0], 4)
+    assert answer["notes"][0].startswith("%s N along the stream at 140 m/s" % along) and "e+" not in along
+    assert not [note for note in answer["notes"] if "e+" in note]
 
 
 def test_a_stream_from_another_side_is_the_same_flow(solve):
@@ -732,15 +746,10 @@ def test_a_case_that_is_kept_has_a_directory_of_its_own(tmp_path, monkeypatch):
     assert first != second and os.path.dirname(first) == os.path.dirname(second) == str(tmp_path / "kept")
 
 
-@pytest.mark.parametrize("least", [0.0, 2000.0])
-def test_a_wind_reaches_the_object_as_it_came_in(tmp_path, solve, least):
-    """In a box with nothing in it, over grass: within 2 % of its law above the lowest cell.
-
-    One that is held under 2 m has no law there that a ground keeps: within a tenth, and over it but for the lowest cell.
-    """
-    wind, case = around.Wind({**GRASS, "minimum": least}, 28.4, 0.0), str(tmp_path / "empty")
+def _empty(case, size, cells):
+    """The mesh of a box with nothing in it, metres a side and cells along each."""
     os.makedirs(os.path.join(case, "system"))
-    length, width, height, cells = 48.0, 6.0, 18.0, (80, 2, 30)
+    length, width, height = size
     corners = [(0, 0, 0), (length, 0, 0), (length, width, 0), (0, width, 0)]
     corners += [(x, y, height) for x, y, _z in corners]
     foam.write(
@@ -752,6 +761,40 @@ def test_a_wind_reaches_the_object_as_it_came_in(tmp_path, solve, least):
         "floor { type wall; faces ((0 3 2 1)); } sides { type patch; faces ((0 1 5 4) (3 7 6 2) (4 5 6 7)); });\n"
         % (" ".join(mesh.vector(each) for each in corners), *cells),
     )
+
+
+def test_a_time_is_named_by_its_iteration_however_many_there_were(tmp_path, solve):
+    """The millionth, which OpenFOAM by itself calls 1e+06: reached from the one before it, in a box of eight cells."""
+    case = str(tmp_path / "late")
+    _empty(case, (2.0, 2.0, 2.0), (2, 2, 2))
+    # Over grass, so that there is something left to solve for: an even stream is its own answer.
+    around._write_solver(case, {}, 28.4, 1.48e-5, ["none"], "fixed", True, around.Wind(GRASS, 28.4, 0.0), 2.0)
+    foam.write(case, "system/fvSchemes", "dictionary", around.SCHEMES % "upwind")
+    foam.run(case, "blockMesh")
+    os.rename(os.path.join(case, "0"), os.path.join(case, "999999"))
+    foam.write(case, "system/controlDict", "dictionary", around._control(1000000, 1))
+    foam.run(case, "simpleFoam")
+    assert foam.times(case) == ["999999", "1000000"]
+
+
+def test_a_time_that_is_not_the_iteration_it_is_of_is_refused_and_not_passed_over(tmp_path):
+    for each in ("0", "950", "1000", "system"):
+        os.makedirs(tmp_path / each)
+    assert foam.times(str(tmp_path)) == ["950", "1000"]
+    os.makedirs(tmp_path / "1e+06")
+    with pytest.raises(support.ToolFailed, match="wrote a time as '1e\\+06'"):
+        foam.times(str(tmp_path))
+
+
+@pytest.mark.parametrize("least", [0.0, 2000.0])
+def test_a_wind_reaches_the_object_as_it_came_in(tmp_path, solve, least):
+    """In a box with nothing in it, over grass: within 2 % of its law above the lowest cell.
+
+    One that is held under 2 m has no law there that a ground keeps: within a tenth, and over it but for the lowest cell.
+    """
+    wind, case = around.Wind({**GRASS, "minimum": least}, 28.4, 0.0), str(tmp_path / "empty")
+    length, width, height, cells = 48.0, 6.0, 18.0, (80, 2, 30)
+    _empty(case, (length, width, height), cells)
     around._write_solver(case, {}, 28.4, 1.48e-5, ["none"], "fixed", True, wind, height)
     foam.write(case, "system/controlDict", "dictionary", around._control(600, 600))
     foam.write(case, "system/fvSchemes", "dictionary", around.SCHEMES % "linearUpwind grad(U)")
