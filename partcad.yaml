@@ -23,12 +23,9 @@ name: //pub/feature/cae/openfoam
 # The release whose sandbox has what these scripts import from PartCAD
 # ('cae_support'): the record writer and the result record, the one conversion
 # of a run's limits, and the shared verdicts - what each run keeps, and how its
-# numbers are judged (see 'keeps:' below). That is the release PartCAD's change
-# is merged as, and the number is set when PartCAD's change is released, as the
-# last step. Until then it is a floor a checkout of that change satisfies (one
-# with changes counts as the release after its version); 0.10.96 itself was
-# published without them.
-partcad: ">=0.10.96"
+# numbers are judged (see 'keeps:' below). 0.10.129 is the first that has them;
+# 0.10.128 has none of them.
+partcad: ">=0.10.129"
 desc: |
   Steady, incompressible flow analysis, by
   [OpenFOAM](https://www.openfoam.com/): laminar through a part, and averaged

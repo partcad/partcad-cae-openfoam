@@ -190,9 +190,8 @@ none. `PARTCAD_OPENFOAM_CASE` keeps that case where you say (see [Tests](#tests)
 The file type declares both under `keeps:` in `partcad.yaml`, so a type it does not keep is refused before
 anything runs, naming the ones it does. A record is cached with the run, so exporting a kept type of a run
 that has not changed runs nothing; so does `-t vtu`. It takes a PartCAD whose sandbox has the record writer,
-the result record and the shared verdicts: this package's `partcad:` floor, the release PartCAD's change is
-merged as. A run with a result to hand over and no record to write it into - a PartCAD older than that - fails,
-saying so.
+the result record and the shared verdicts: 0.10.129, which is this package's `partcad:` floor. A run with a
+result to hand over and no record to write it into - a PartCAD older than that - fails, saying so.
 
 Every file is kept as it was written. The logs say where the run was: each names the case's directory (the
 run's temporary one), the machine (in an image, the container's name), the process id and when it ran, and
