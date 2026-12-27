@@ -3,10 +3,16 @@
 #
 # Licensed under Apache License, Version 2.0.
 #
-"""`pc cae cfd`, by OpenFOAM: steady, laminar, incompressible flow through one part.
+"""`pc cae cfd`, by OpenFOAM: steady, incompressible flow through one part, or around an object.
+
+A scenario with `domain: around` is a stream past an object, and is
+`around_openfoam`'s. Everything below is of the other question, a flow through:
+steady and laminar.
 
 The part is read as the **fluid volume** -- the space the fluid is in, not the
-wall around it: a duct is analysed by declaring its bore as a part.
+wall around it: a duct is analysed by declaring its bore as a part. With `domain:
+inside` the fluid is what a part or an assembly encloses, and it is PartCAD that
+hands over the solid of it, closed at the ports: the same question from here on.
 
 The boundary conditions are the `cfd:` keys, applied to the surfaces their ports
 cover (PartCAD has turned each port's sketch into faces before this runs):
@@ -15,6 +21,9 @@ cover (PartCAD has turned each port's sketch into faces before this runs):
   surface it acts on is a pressure, and a pressure difference is what drives an
   incompressible flow -- so a `load:` of 5 mN on an inlet of 78.5 mm^2 holds
   that inlet at 63.7 Pa above the outlet.
+* `flow:` and `speed:` name how much of it comes in at an inlet, or how fast: PartCAD hands
+  over both of whichever was stated, and the pressure that takes is what is found. The
+  flow comes in with the profile it would have out of a long duct of its shape.
 * `outlet:` names where it **leaves**, held at the reference pressure.
 * Every other surface is a **wall**: no slip, the fluid is held still against
   it. `fix:` may name walls as well; it changes nothing, since everything that
@@ -57,6 +66,7 @@ import tempfile
 # `runpy.run_path()` leaves the script's directory off `sys.path`, so the
 # sibling module below is not importable without saying where it is.
 sys.path.append(os.path.dirname(__file__))
+import around_openfoam  # noqa: E402
 import openfoam_common as foam  # noqa: E402
 from openfoam_common import support  # noqa: E402
 
@@ -75,6 +85,10 @@ NOT_SETTLED = "Raise 'iterations', or refine the mesh where the flow turns."
 
 def process(path, request):
     try:
+        if request.get("stream") is not None:
+            with tempfile.TemporaryDirectory() as case:
+                case = foam.kept_in(case)
+                return around_openfoam.analyse(request, case, lambda *surface: _hand_over(request, *surface))
         return _analyse(path, request)
     except (support.ToolMissing, support.ToolFailed, support.Misconfigured) as e:
         return support.failed(e)
@@ -89,13 +103,14 @@ def _analyse(path, request):
     viscosity = float(request.get("viscosity", 1.82e-5))
 
     inlets, inlet_records, inlet_empty = support.condition_groups(request, "load", "inlet")
+    fed, fed_records, fed_empty = support.condition_groups(request, "flow", "fed")
     outlets, outlet_records, outlet_empty = support.condition_groups(request, "outlet", "outlet")
-    for record in inlet_empty + outlet_empty:
+    for record in inlet_empty + fed_empty + outlet_empty:
         findings.append(_nothing_covered(record))
-    if not inlet_records:
+    if not inlet_records and not fed_records:
         raise support.ToolFailed(
-            "'cfd:' drives nothing: name an inlet under 'load:', with the force behind the flow, on a port "
-            "whose sketch lies on a surface of the part"
+            "'cfd:' drives nothing: name an inlet under 'load:', with the force behind the flow, or under 'flow:', with how "
+            "much of it comes in, on a port whose sketch lies on a surface of the part"
         )
     if not outlet_records:
         raise support.ToolFailed(
@@ -104,12 +119,11 @@ def _analyse(path, request):
         )
 
     with tempfile.TemporaryDirectory() as case:
-        # A directory to keep the case in, for whoever is debugging one by hand.
-        case = os.environ.get("PARTCAD_OPENFOAM_CASE") or case
+        case = foam.kept_in(case)
         msh = os.path.join(case, "part.msh")
         mesh = support.mesh(
             request,
-            {**inlets, **outlets},
+            {**inlets, **fed, **outlets},
             size=float(request.get("mesh_size", 0.05)),
             order=1,
             rest="walls",
@@ -124,15 +138,22 @@ def _analyse(path, request):
         for index, record in enumerate(inlet_records):
             area = float(record["area"]) * M2_PER_MM2
             pressures["inlet%d" % index] = float(record["load"]) / area
+        rates = {"fed%d" % index: float(record["flow"]) for index, record in enumerate(fed_records)}
         # The dictionaries first: every OpenFOAM application, the mesh
         # converter included, starts by reading the case's controlDict.
-        _write_case(case, request, pressures, list(outlets), walls, density, viscosity)
+        _write_case(case, request, pressures, list(outlets), walls, density, viscosity, rates)
         foam.run(case, "gmshToFoam", msh)
         foam.retype_patches(case, walls)
         if request.get("poly_dual", True):
             foam.run(
                 case, "polyDualMesh", "%g" % float(request.get("feature_angle", 70)), "-overwrite", "-concaveMultiCells"
             )
+
+        if rates:
+            # How the flow comes in is of the mesh's own faces, which there are only now.
+            mesh = foam.read_points(case), foam.read_faces(case)
+            let_in = {name: _let_in(case, name, rate, mesh) for name, rate in rates.items()}
+            _write_case(case, request, pressures, list(outlets), walls, density, viscosity, let_in)
 
         log = foam.run(case, "simpleFoam")
         iterations = _iterations(log)
@@ -154,8 +175,8 @@ def _analyse(path, request):
         # The static pressure at each end, averaged over its faces by area.
         # Kinematic, as 'p' is in an incompressible solver -- pressure over
         # density -- until it is multiplied back by the density.
-        areas = foam.patch_areas(case, [*inlets, *outlets])
-        upstream = foam.patch_mean(case, time, "p", inlets, areas)
+        areas = foam.patch_areas(case, [*inlets, *fed, *outlets])
+        upstream = foam.patch_mean(case, time, "p", [*inlets, *fed], areas)
         downstream = foam.patch_mean(case, time, "p", outlets, areas)
         pressure_drop = None
         if upstream is not None and downstream is not None:
@@ -189,7 +210,10 @@ def _analyse(path, request):
     findings.extend(_validity(iterations, measured.get("reynolds"), request))
     findings.extend(_verdict(measured.get("peak_speed"), flow, request, at=at))
 
-    applied = ", ".join("%s Pa" % support.figures(value, 4) for value in pressures.values())
+    applied = ", ".join(
+        ["%s Pa" % support.figures(value, 4) for value in pressures.values()]
+        + ["%s m^3/s let in" % support.figures(rate, 4) for rate in rates.values()]
+    )
     return {
         "success": True,
         "findings": findings,
@@ -216,6 +240,34 @@ def _analyse(path, request):
         ]
         + notes,
     }
+
+
+def _hand_over(request, points, triangles, pressure):
+    """The surface of an object in a stream and the pressure on it, into the run's record as values, which PartCAD colours.
+
+    Points in metres, and the pressure in Pa, of each triangle: a cell's, as `_result()` has it. The case is not kept
+    beside it, as the one through a part is: it is gigabytes, and one for every side a wind is asked from.
+    """
+
+    def put(kept):
+        result = kept.result(
+            [[float(each) for each in point] for point in points], [[int(k) for k in t] for t in triangles]
+        )
+        result.field("pressure", [float(each) for each in pressure], unit="Pa", location="face", quantity="pressure")
+        result.default("pressure")
+
+    foam.keep(request, None, None, result=put)
+
+
+def _let_in(case, name, rate, mesh=None):
+    """The speed at each face of an inlet that is let `rate` in, in m^3/s, as OpenFOAM writes a field on a patch."""
+    speeds, areas, looks = foam.developed_profile(case, name, mesh)
+    # A face of the mesh's edge looks out of the fluid, and the flow goes the other way.
+    inwards = -(speeds * rate / areas.sum())[:, None] * looks
+    return "nonuniform List<vector> %d ( %s )" % (
+        len(inwards),
+        " ".join("(%.10g %.10g %.10g)" % tuple(v) for v in inwards),
+    )
 
 
 def _peak(speeds):
@@ -382,14 +434,15 @@ def _iterations(log):
     return int(match.group(1)) if match else None
 
 
-def _write_case(case, request, pressures, outlets, walls, density, viscosity):
+def _write_case(case, request, pressures, outlets, walls, density, viscosity, rates=None):
     """The dictionaries of a steady laminar incompressible case.
 
     Pressures are kinematic -- divided by the density -- because that is what an
     incompressible solver in OpenFOAM solves for. The inlets are held at their
     pressure and the outlets at zero, and the velocity on both is left to follow
     from that ('pressureInletOutletVelocity'), which is how a flow driven by a
-    pressure difference is posed. Walls are no-slip.
+    pressure difference is posed. An inlet of `rates` is let so many m^3/s in through, with the
+    profile it would have out of a long duct. Walls are no-slip.
     """
     iterations = int(request.get("iterations", 2000))
     residual = float(request.get("residual", 1e-6))
@@ -408,8 +461,8 @@ writeInterval   %d;
 writeFormat     ascii;
 writePrecision  10;
 writeCompression off;
-runTimeModifiable false;
-""" % (iterations, iterations),
+%srunTimeModifiable false;
+""" % (iterations, iterations, foam.TIMES),
     )
     foam.write(
         case,
@@ -457,6 +510,12 @@ relaxationFactors { equations { U 0.9; ".*" 0.9; } fields { p 1.0; } }
     for name, value in pressures.items():
         p_patches.append("    %s { type fixedValue; value uniform %.10g; }" % (name, value / density))
         u_patches.append("    %s { type pressureInletOutletVelocity; value uniform (0 0 0); }" % name)
+    for name, let_in in (rates or {}).items():
+        # The gradient the flow has there, which is next to none: written with its values, unlike 'zeroGradient'.
+        p_patches.append("    %s { type fixedFluxPressure; value uniform 0; }" % name)
+        # A number until there is a mesh to say it face by face for.
+        value = let_in if isinstance(let_in, str) else "uniform (0 0 0)"
+        u_patches.append("    %s { type fixedValue; value %s; }" % (name, value))
     for name in outlets:
         p_patches.append("    %s { type fixedValue; value uniform 0; }" % name)
         u_patches.append("    %s { type pressureInletOutletVelocity; value uniform (0 0 0); }" % name)

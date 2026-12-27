@@ -2,7 +2,8 @@
 # case writer, the measurements, the verdicts, what a run keeps and the result
 # it hands PartCAD as values -- and the example's pipe solved end to end, its
 # flow rate against Hagen-Poiseuille and its record read back with PartCAD's
-# own reader.
+# own reader. And the flows around an object, some of them solved, which need a
+# PartCAD that has scenarios and skip as a whole on one that has none.
 #
 # They run INSIDE the image this package builds - the one `partcad.yaml` pins,
 # `<tag>-amd64` as PartCAD pulls it, and built here from the Dockerfile where a
@@ -92,7 +93,7 @@ jobs:
             --env GITHUB_STEP_SUMMARY=/work/.test-summary.md \
             --env PYTHON_VERSION="${PYTHON_VERSION}" \
             --entrypoint /bin/sh "${PINNED}" -c \
-            'python3 -m pip install --quiet --root-user-action=ignore pytest pyyaml numpy $(python3 -c "import runpy; v = runpy.run_path(\"partcad/src/partcad/sandbox_versions.py\"); print(v[\"BUILD123D\"], v[\"OCP\"])") && python3 -m pytest -v -rs test_openfoam.py'
+            'python3 -m pip install --quiet --root-user-action=ignore pytest pyyaml numpy $(python3 -c "import runpy; v = runpy.run_path(\"partcad/src/partcad/sandbox_versions.py\"); print(v[\"BUILD123D\"], v[\"OCP\"])") && python3 -m pytest -v -rs test_openfoam.py test_around.py'
           STATUS=$?
           cat .test-summary.md >> "${GITHUB_STEP_SUMMARY}" 2>/dev/null
           exit "${STATUS}"

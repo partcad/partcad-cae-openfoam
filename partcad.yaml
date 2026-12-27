@@ -23,22 +23,24 @@ name: //pub/feature/cae/openfoam
 # The release whose sandbox has what these scripts import from PartCAD
 # ('cae_support'): the record writer and the result record, the one conversion
 # of a run's limits, and the shared verdicts - what each run keeps, and how its
-# numbers are judged (see 'keeps:' below). That is the release PartCAD's change
-# is merged as, and the number is set when PartCAD's change is released, as the
-# last step. Until then it is a floor a checkout of that change satisfies (one
-# with changes counts as the release after its version); 0.10.96 itself was
-# published without them.
-partcad: ">=0.10.96"
+# numbers are judged (see 'keeps:' below). 0.10.129 is the first that has them;
+# 0.10.128 has none of them.
+partcad: ">=0.10.129"
 desc: |
-  Steady, laminar, incompressible flow analysis, by
-  [OpenFOAM](https://www.openfoam.com/).
+  Steady, incompressible flow analysis, by
+  [OpenFOAM](https://www.openfoam.com/): laminar through a part, and averaged
+  over its turbulence around an object.
 
-  The part is the fluid volume. Its inlets are driven by a pressure (the `load:`
+  Through a part, the part is the fluid volume. Its inlets are driven by a pressure (the `load:`
   of the port over the area its sketch covers), its outlets are held at the
   reference pressure, and every other surface is a no-slip wall. The result is
   the velocity and the pressure on the part's boundary, cell by cell, as values
   PartCAD colours; the flow rate, speeds, pressure drop and Reynolds number as
   measurements; and the OpenFOAM case itself, kept for `pc cae export`.
+
+  Around a part or an assembly (`domain: around`), it answers with the force and
+  the moment the stream puts on it, and on each member of an assembly, and with
+  the pressure on its surface.
 
 # What the script imports. Declared even though the image carries them, because
 # `dockerImage` says where the analysis runs *best*, not where it runs at all: a
@@ -54,13 +56,18 @@ pythonRequirements:
 
 cae:
   cfd:
-    desc: Steady laminar incompressible flow through the part - the velocity and the pressure on its boundary, cell by cell - plus findings.
+    desc: Steady incompressible flow through a part, laminar, or around an object, averaged - what it does at the surface, cell by cell - plus findings.
     nickname: OpenFOAM
     path: cfd_openfoam.py
     extension: glb
     # It hands PartCAD its result as values ('result.glb'), which PartCAD colours: the range a
     # picture is drawn over is the picture's, and 'scale_to_allowable' no parameter of it.
     result: values
+    # What a scenario may state of a flow around an object, besides the stream: a
+    # sweep of it, a ground that moves with it, a wind that is slower near the ground
+    # ('profile'), and whatever else is in the scene.
+    # A free surface is not in it.
+    reads: [flow, domain.inside, domain.around, sweep, ground.moving, disk, profile, surroundings]
     # Where the analysis runs best, and the reason this package can promise to
     # work on a machine that has nothing installed: Debian's OpenFOAM and gmsh,
     # for amd64 and arm64 alike. The tag is a hash of what the image is built
@@ -68,15 +75,19 @@ cae:
     dockerImage: ghcr.io/partcad/partcad-cae-openfoam:e8822e84b375
     # How long a solve may be silent before PartCAD's client gives up on it, in
     # seconds: a flow is the slowest analysis there is, and the client's default
-    # is five minutes. PartCAD announces this window while the analysis runs.
-    timeout: 1800
+    # is five minutes. PartCAD announces this window while the analysis runs. A
+    # flow around something is solved on two meshes, and half a million cells
+    # take an hour on a machine with something else to do.
+    timeout: 7200
 
     # What a run keeps of what OpenFOAM read and wrote, by type, for
     # 'pc cae export -t <type>': each exactly as the run left it, rather than
     # deleted with its temporary directory. Declared here so that an export
     # knows which types it can ask for before anything runs; the script keeps
     # both, before the case goes ('openfoam_common.keep'). The case is a
-    # directory, kept whole and handed out as one.
+    # directory, kept whole and handed out as one. Of a flow around an object
+    # neither is kept: gmsh made no mesh of it, and its case is gigabytes for
+    # every side the stream is asked from. An export then says so.
     keeps:
       case: {directory: true, desc: "The OpenFOAM case simpleFoam solved, whole: its dictionaries, the polyhedral mesh, every field it wrote and each application's log"}
       msh: {desc: "The tetrahedral mesh gmsh made of the part, each condition's surfaces a named group, as gmshToFoam read it"}
@@ -107,7 +118,9 @@ cae:
 
     # The solver. `iterations` is how many SIMPLE steps it may take to settle;
     # `residual` is how small the initial residuals have to be for it to count as
-    # settled. Not settling is a finding, never a quiet answer.
+    # settled. Not settling is a finding, never a quiet answer. Around an object
+    # the solver is given no looser one than 1e-5: past that it is the loads that
+    # say when the flow stands still.
     iterations: 2000
     residual: 1.0e-6
 
@@ -118,6 +131,37 @@ cae:
     # which an edge of the part is kept sharp in the dual.
     poly_dual: true
     feature_angle: 70
+
+    # A flow around an object. `mesh_size` is there how big a cell may be at the
+    # object, as a fraction of the object's largest dimension; the cells are the
+    # world's, halved until they are no bigger. What is thinner than
+    # `cells_across` of them, or the narrowest gap where it is narrower, is given
+    # cells of its own, over `thin_levels` halvings at most, and is a finding
+    # where that is not enough. So is a surface more than `wall_share` of which has cells past
+    # where a wall function is one.
+    cells_across: 3
+    thin_levels: 2
+    wall_share: 0.25
+    # Solve it on a mesh twice as coarse as well, and say how much of the force
+    # that changes: past `mesh_sensitivity` of it is a finding. It takes a part of
+    # the time the solve itself does, and is what tells an answer from its mesh's:
+    # a rounded body on too coarse a mesh is pushed half as hard again as it is,
+    # with nothing else out of order.
+    mesh_study: true
+    mesh_sensitivity: 0.10
+
+    # What a bluff body leaves behind it seldom stands still, so it is solved for
+    # at most so many iterations. One that stands still before that is done; of
+    # any other the force is the mean over the second half of them. A force or a
+    # moment whose mean still moved by more than `settled` of itself, or that
+    # swung by more than twice that about it, is a finding, and a warning where
+    # it is of one member alone; so is a pressure whose residual is over `settled_residual`.
+    iterations_around: 1000
+    settled: 0.05
+    settled_residual: 0.01
+    # How much of the stream's speed is gusts too small to see, as it comes in:
+    # 0.01 is a good wind tunnel's, and the wind over open country 0.1 and more.
+    turbulence_intensity: 0.01
 
     # What counts as a finding, besides a flow that did not settle and a flow
     # too fast to be laminar: a speed past which the geometry is not doing what
