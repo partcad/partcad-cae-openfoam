@@ -389,7 +389,7 @@ Of a flow around an object, whose fluid is its scene's:
 | `mesh_study` | true | solve on a mesh twice as coarse as well, and say how far the force moved |
 | `mesh_sensitivity` | 0.10 | how far it may, over the force |
 | `iterations_around` | 1000 | iterations it is solved for, unless every load of it stands still first |
-| `residual` | 1e-6 | initial residual below which it has |
+| `residual` | 1e-6 | initial residual below which it has. One over 1e-4 is taken as that: what a load still does is not known by a looser one, and then it is the loads that say when it stands still |
 | `settled` | 0.05 | how far the mean of the force and of the moment may still move, over itself; it may swing by twice that. What a member bears is warned of past it |
 | `settled_residual` | 0.01 | what the pressure's residual has to be under, where it has not settled |
 | `turbulence_intensity` | 0.01 | the gusts too small to see that the stream comes in with, over its speed; more than nought |

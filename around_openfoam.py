@@ -75,6 +75,10 @@ FEWEST = 5
 # A flow every load of which stayed within this much of its mean over this many looks stands still, and is not solved
 # for any longer.
 STILL, LOOKS = 0.005, 8
+# The solver itself takes a flow to stand still once its residuals are under what is asked for, and then no load is looked
+# at over time. So it is asked for no more than this, and what is looser leaves it to the loads. Of a flow round a blade every
+# load was within 0.01 % of where it ended at 1.3e-5, and nothing is known of any at 0.01.
+SOLVED = 1e-4
 # How far one of them may be from their mean, in what their mean may still have moved.
 SWING = 2.0
 # How many loads of members that had not settled a warning names.
@@ -325,7 +329,7 @@ def _write_solver(case, request, speed, nu, walls, floor, turbulent, wind=None, 
     the box goes. `fast` is how fast the fluid goes where the stream stands still and
     the rotors alone move it: the box is then open to all sides.
     """
-    residual = float(request.get("residual", 1e-6))
+    residual = min(float(request.get("residual", 1e-6)), SOLVED)
     foam.write(case, "system/controlDict", "dictionary", _control(1, 1))
     foam.write(case, "system/fvSchemes", "dictionary", SCHEMES % "upwind")
     foam.write(
@@ -664,6 +668,16 @@ class Case:
         import numpy as np
 
         self.request = request
+        # Read before anything is solved: what is no such number was found out after it.
+        try:
+            self.settled = float(request.get("settled", 0.05))
+        except (TypeError, ValueError):
+            self.settled = math.nan
+        if not self.settled >= 0:
+            raise support.ToolFailed(
+                "'settled' is %r: it is how far a load may still move, as a part of it, such as 0.05"
+                % (request["settled"],)
+            )
         world, stream = request["world"], request["stream"]
         medium = world["medium"]
         self.density, viscosity = float(medium["density"]), medium.get("viscosity")
@@ -837,8 +851,9 @@ class Answer:
 
     def over(self, limit):
         """The loads of it that had not settled to within `limit`, as 'swings' has them, the worst of them first."""
-        by = [(max(moved / limit, swing / (SWING * limit)), each) for each in self.loads for moved, swing in [each[2:]]]
-        return [each for much, each in sorted(by, key=lambda one: -one[0]) if much > 1.0]
+        # By what each was off, and not by how many times what is allowed, which may be nothing.
+        by = sorted(self.loads, key=lambda each: -max(each[2], each[3] / SWING))
+        return [each for each in by if each[2] > limit or each[3] > SWING * limit]
 
     def restless(self, asked):
         """What members bear that had not settled, of an answer that is no worse for it otherwise.
@@ -846,7 +861,7 @@ class Answer:
         As {member: {which load: how far off}}, over what each is held against, and as a warning that says the
         same. None of it where the flow stood still, or where too little was looked at to tell.
         """
-        limit = float(asked.request.get("settled", 0.05))
+        limit = asked.settled
         over = [] if self.still or len(self.pushed) < FEWEST else [each for each in self.over(limit) if each[0]]
         found = {}
         for member, which, moved, swing in over:
@@ -867,7 +882,7 @@ class Answer:
     def untrusted(self, asked):
         """What says that these numbers are not to be relied on, as findings."""
         request, findings = asked.request, []
-        limit = float(request.get("settled", 0.05))
+        limit = asked.settled
         if not self.still:
             count = len(self.pushed)
             # The whole object's: what a member bears is no part of what is asked of the object, and is warned of ('restless').

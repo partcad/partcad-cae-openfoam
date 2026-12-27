@@ -365,6 +365,34 @@ def test_what_a_member_bears_that_did_not_settle_is_warned_of_and_fails_nothing(
         assert judged(case, **loads)[1].restless(case) == ({}, [])
 
 
+def test_nothing_may_move_where_that_is_what_is_asked_for():
+    """`settled: 0`: what did not move at all has settled, and whatever did has not."""
+    case = around.Case(asked(box((0, 0, 0), (100, 100, 100)), ground="fixed", settled=0))
+    messages, answer = judged(case)
+    assert messages == [] and answer.restless(case) == ({}, [])
+    whole = [(None, "force", 1e-6, 0.0), (None, "moment", 0.0, 0.03)]
+    messages, answer = judged(case, loads=whole + [("leg", "force", 0.0, 1e-6), ("leg", "moment", 0.0, 0.0)])
+    # The one that was off by more is first, as where something is allowed.
+    ((message),) = messages
+    assert message.startswith("The moment did not settle") and "nor did the force" in message
+    assert answer.restless(case)[0] == {"leg": {"force": 1e-6}}
+
+
+@pytest.mark.parametrize("stated", ["fast", None, -0.05, math.nan])
+def test_what_is_no_part_of_a_load_is_refused_before_anything_is_solved(stated):
+    with pytest.raises(support.ToolFailed, match="'settled' is .*: it is how far a load may still move"):
+        around.Case(asked(box((0, 0, 0), (100, 100, 100)), settled=stated))
+
+
+@pytest.mark.parametrize(
+    "stated, given", [({}, "1e-06"), ({"residual": 1e-5}, "1e-05"), ({"residual": 0.01}, "0.0001")]
+)
+def test_the_solver_says_that_a_flow_stands_still_by_no_loose_residual(tmp_path, stated, given):
+    around._write_solver(str(tmp_path), stated, 10.0, 1.5e-5, ["object"], None, True)
+    with open(tmp_path / "system" / "fvSolution") as f:
+        assert 'residualControl { p %s; U %s; "(k|omega)" %s; }' % (given, given, given) in f.read()
+
+
 def test_a_mesh_too_coarse_for_a_thin_object_or_for_a_wall_function_is_told():
     shape = box((0, 0, 0), (10, 1000, 1000))
     case = around.Case(asked(shape, ground="fixed", cells_across=3, thin_levels=2))
@@ -619,6 +647,22 @@ def test_a_solve_goes_on_until_every_load_of_it_stands_still(solve, monkeypatch)
     assert ["the force on 'back' moved by 0.0 % and swung by 20.0 %" in each for each in answer["warnings"]] == [True]
     bodies = answer["measurements"]["bodies"]
     assert bodies["back"]["unsettled"] == {"force": 0.2} and "unsettled" not in bodies["front"]
+
+
+def test_a_loose_residual_leaves_it_to_the_loads_to_stand_still(solve, monkeypatch):
+    """With 0.5 asked for the solver took any flow to stand still at the first look, and nobody looked at its loads."""
+    looked, before = [], around.swings
+    monkeypatch.setattr(around, "swings", lambda pushed, *more: looked.append(len(pushed)) or before(pushed, *more))
+    request = asked(box((-5, -5, -5), (5, 5, 5)), speed=0.1, residual=0.5, iterations_around=200)
+    # As far as it is given to the solver, this flow gets there by itself: it is looked at once, as it stands.
+    answer, _ = solve(request)
+    assert answer["quality"]["residual"] <= around.SOLVED and looked == [1] and answer["findings"] == []
+    # And where it does not, it is looked at until its loads stand still, whatever was asked for.
+    monkeypatch.setattr(around, "SOLVED", 1e-12)
+    looked.clear()
+    answer, _ = solve(request)
+    assert set(looked) == {around.LOOKS} and answer["quality"]["force_swing"] < around.STILL
+    assert answer["quality"]["iterations"] < 200 and answer["findings"] == []
 
 
 def test_a_gap_is_really_meshed_as_finely_as_it_is_said_to_be(solve, monkeypatch):
