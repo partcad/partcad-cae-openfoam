@@ -718,7 +718,10 @@ class Case:
                 "too small, for there to be any turbulence: state a medium with no 'profile'"
             )
         self.wind = Wind(profile, self.speed, self.floor) if profile else None
-        # A wind that is slower near the ground is faster than it is stated to be over the height it is stated at.
+        # A wind that is slower near the ground is faster than it is stated to be over the height it is stated at. Only the
+        # speed of sound is held against that. Whether there is turbulence, and how far out a wall function is one, stay
+        # with the speed that is stated, on purpose: a wind with a profile that has none is refused already, and the
+        # second is the estimate of a flat plate, which moves by a sixth between the 22 and the 28 m/s of a wind over a carport.
         self.fastest = self.fast
         if self.wind is not None:
             self.fastest = max(self.fast, self.wind.at(float(self.everything[1][2]) - self.floor))
